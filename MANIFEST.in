@@ -1,0 +1,5 @@
+include THIRD_PARTY_NOTICES.md
+include VALIDATION.md
+recursive-include LICENSES *.txt
+recursive-include examples *.py *.npz
+recursive-include tests *.py

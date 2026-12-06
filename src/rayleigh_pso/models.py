@@ -1,0 +1,89 @@
+"""Dong's 13-parameter continental profile on the reference elastic grid."""
+
+from functools import lru_cache
+from pathlib import Path
+
+import numpy as np
+from scipy.interpolate import BSpline
+
+DEPTH = np.arange(0.0, 150.5, 0.5)
+N_PARAMETERS = 13
+PARAMETERS = ("sed_top_vs", "sed_thickness", "sed_bottom_vs", "crust_thickness",
+              "crust_1", "crust_2", "crust_3", "crust_4",
+              "mantle_1", "mantle_2", "mantle_3", "mantle_4", "mantle_5")
+DONG_BOUNDS = np.loadtxt(Path(__file__).parent / "data" / "dong_bounds.csv", delimiter=",")
+CONTINENTAL_BOUNDS = DONG_BOUNDS.copy()
+CONTINENTAL_BOUNDS[:4] = [[0.8, 2.0], [0.25, 10.0], [1.5, 3.7], [25.0, 75.0]]
+DEFAULT_PRIOR = "continental"
+BOUNDS = {"continental": CONTINENTAL_BOUNDS, "dong": DONG_BOUNDS}
+
+
+def physical_parameters(theta, prior=DEFAULT_PRIOR):
+    theta = np.atleast_2d(np.asarray(theta, dtype=np.float64))
+    if theta.ndim != 2 or theta.shape[1] != N_PARAMETERS:
+        raise ValueError("theta must have shape [batch,13]")
+    if not np.all(np.isfinite(theta) & (theta >= 0) & (theta <= 1)):
+        raise ValueError("theta must be finite and in the unit hypercube")
+    box = BOUNDS[prior]
+    return box[:, 0] + theta * (box[:, 1] - box[:, 0])
+
+
+@lru_cache(maxsize=4)
+def _basis(ncoef, spline_samples=60):
+    knots = np.r_[[0.0] * 3, np.linspace(0.0, 1.0, ncoef - 2), [1.0] * 3]
+    return BSpline(knots, np.eye(ncoef), 3)(np.linspace(0, 1, spline_samples))
+
+
+def _region(values, fraction):
+    q = np.clip(fraction, 0, 1) * (values.shape[1] - 1)
+    idx = np.minimum(q.astype(int), values.shape[1] - 2)
+    lo = np.take_along_axis(values, idx, axis=1)
+    hi = np.take_along_axis(values, idx + 1, axis=1)
+    return lo + (q - idx) * (hi - lo)
+
+
+def _profile(p, depth, spline_samples=60):
+    # Reproduce Dong's 60-point-per-spline linear resampling, including transitions
+    # from the sediment endpoint and crust endpoint to the next sampled coefficient.
+    z = np.asarray(depth, dtype=float)
+    if z.ndim != 1 or not np.isfinite(z).all() or (z < 0).any() or (z > 150).any():
+        raise ValueError("depth must be a finite vector on [0,150] km")
+    top, sediment, bottom, crust = (p[:, i, None] for i in range(4))
+    moho = sediment + crust
+    crust_samples = p[:, 4:8] @ _basis(4, spline_samples).T
+    mantle_samples = p[:, 8:] @ _basis(5, spline_samples).T
+    crust_samples[:, 0] = bottom[:, 0]
+    mantle_samples[:, 0] = crust_samples[:, -1]
+    sed = top + (bottom - top) * (z / sediment)
+    cryst = _region(crust_samples, (z - sediment) / crust)
+    mantle = _region(mantle_samples, (z - moho) / (150 - moho))
+    return np.where(z <= sediment, sed, np.where(z <= moho, cryst, mantle))
+
+
+def profile(theta, depth=DEPTH, prior=DEFAULT_PRIOR):
+    """Evaluate continuous Vs at depths in km; output [batch, depth]."""
+    return _profile(physical_parameters(theta, prior), depth)
+
+
+def elastic_properties(vs, depth):
+    """Dong et al.'s depth-dependent Brocher/upper-mantle closure, in km/s and g/cm³."""
+    v = np.asarray(vs)
+    vp = 0.9409 + v * (2.0947 + v * (-0.8206 + v * (0.2683 - 0.0251 * v)))
+    rho = 1.22679 + v * (1.53201 + v * (-0.83668 + v * (0.20673 - 0.01656 * v)))
+    upper = np.asarray(depth) < 120.0
+    return np.where(upper, vp, 1.789 * v), np.where(upper, rho, 3.42 + (v - 4.5) / 4.5)
+
+
+def _full_layers(p, spline_samples=60):
+    vs = _profile(p, DEPTH, spline_samples)
+    vp, rho = elastic_properties(vs, DEPTH)
+    h = np.full_like(vs, 0.5)
+    h[:, -1] = 0.0
+    return np.stack((h, vp, vs, rho), axis=2)
+
+
+def full_layers(theta, prior=DEFAULT_PRIOR, *, spline_samples=60):
+    """The 301-row 0.5 km Dong reference stack, with a terminal elastic half-space."""
+    if spline_samples not in (30, 60):
+        raise ValueError('Dong splines support 30 (published GRU demo) or 60 (common physical model) samples')
+    return _full_layers(physical_parameters(theta, prior), spline_samples)

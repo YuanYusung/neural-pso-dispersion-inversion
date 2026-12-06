@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "rayleigh-pso"
+version = "0.1.0"
+description = "Online neural guidance for Rayleigh-wave forward modeling and PSO inversion"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["numpy>=1.26", "scipy>=1.11", "torch>=2.4"]
+license-files = ["LICENSES/*.txt"]
+
+[project.scripts]
+rayleigh-pso = "rayleigh_pso.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+namespaces = false
+
+[tool.setuptools.package-data]
+rayleigh_pso = ["data/*.csv", "native_src/*.cu", "native_src/*.cuh", "native_src/*.hpp", "native_src/common/*.hpp"]
