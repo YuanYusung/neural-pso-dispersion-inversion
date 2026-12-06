@@ -133,7 +133,7 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
     personal_cost = np.full(particles, np.inf)
     global_cost = np.inf
     trace = {key: [] for key in ("best_cost", "best_theta", "best_c", "elapsed_s", "valid_models",
-                                "local_evaluations", "fallback_slots", "window_slots", "layer_s",
+                                "local_evaluations", "fallback_slots", "window_slots", "global_window_slots", "layer_s",
                                 "forward_s", "kernel_s", "training_s")}
     inertia, cognitive, social = PSO_COEFFICIENTS
     for generation in range(iterations):
@@ -154,7 +154,8 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
             ("valid_models", int(finite.sum())), ("local_evaluations", forward["n_eval"]),
         ):
             trace[key].append(value)
-        for key in ("fallback_slots", "window_slots", "layer_s", "forward_s", "kernel_s", "training_s"):
+        for key in ("fallback_slots", "window_slots", "global_window_slots", "layer_s", "forward_s", "kernel_s",
+                    "training_s"):
             trace[key].append(forward[key])
         if generation + 1 < iterations:
             r1, r2 = uniforms[generation]
@@ -174,7 +175,8 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
         best_wrms=float(global_cost), wall_s=trace["elapsed_s"][-1], weights_before=weights_before,
         weights_after=solver.guide.fingerprint(), optimizer_steps_total=solver.guide.steps, training=training,
         equation_evaluations=sum(trace["local_evaluations"]), fallback_slots=sum(trace["fallback_slots"]),
-        window_slots=sum(trace["window_slots"]), forward_s=sum(trace["forward_s"]),
+        window_slots=sum(trace["window_slots"]), global_window_slots=sum(trace["global_window_slots"]),
+        transfer=solver.transfer_status(), forward_s=sum(trace["forward_s"]),
         kernel_s=sum(trace["kernel_s"]), layer_s=sum(trace["layer_s"]), training_s=sum(trace["training_s"]),
     )
     result = InversionResult(
@@ -226,7 +228,7 @@ def dispersion_order(observations):
 
 def invert_route(sites, output, *, order="dispersion", seed=DEFAULT_SEED, particles=DEFAULT_PARTICLES,
                  iterations=DEFAULT_ITERATIONS, backend="cpu", native_dir=DEFAULT_NATIVE_DIR, workers=8,
-                 cuda_threads=16, prior=DEFAULT_PRIOR, checkpoint=None, on_cell=None):
+                 cuda_threads=16, prior=DEFAULT_PRIOR, checkpoint=None, replay=None, frozen=False, on_cell=None):
     """Run (site ID, Observation) pairs with one continually updated guide."""
     validate_run(particles, iterations, seed)
     sites = list(sites)
@@ -248,7 +250,8 @@ def invert_route(sites, output, *, order="dispersion", seed=DEFAULT_SEED, partic
         raise ValueError("route order must be dispersion or input")
 
     solver = GuidedForward(periods, backend=backend, native_dir=native_dir, workers=workers,
-                           cuda_threads=cuda_threads, prior=prior, seed=seed, checkpoint=checkpoint)
+                           cuda_threads=cuda_threads, prior=prior, seed=seed, checkpoint=checkpoint,
+                           replay=replay, frozen=frozen)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     seeds = {name: seed + i for i, name in enumerate(names)}
@@ -257,6 +260,7 @@ def invert_route(sites, output, *, order="dispersion", seed=DEFAULT_SEED, partic
         periods=periods.tolist(), adjacent_dispersion_distances=jumps, completed=[],
         backend=backend, threads=solver.threads, kernel_sha256=solver.kernel_sha256, prior=prior,
         initial_guide_weights=solver.guide.fingerprint(), particles=particles, iterations=iterations,
+        replay=solver.replay_mode, frozen=solver.frozen,
         observations={name: obs.fingerprint() for name, obs in sites},
     )
     route_path = output / "route.json"

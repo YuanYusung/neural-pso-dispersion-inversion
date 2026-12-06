@@ -105,6 +105,55 @@ class TestCore(unittest.TestCase):
         self.assertEqual(result["window_slots"], len(theta))
         self.assertEqual(solver.guide.radius.shape, (1,))
 
+    def test_global_replay_bootstraps_resumes_and_freezes(self):
+        rng = np.random.default_rng(329)
+        theta = self.truths["lvz"] + rng.normal(0., .015, size=(40, 13))
+        solver = self.solver(replay="both")
+        self.assertEqual(solver.solve(theta)["global_window_slots"], 0)
+        for i in range(1, 5):
+            solver.solve(theta + i * .001)
+        self.assertGreater(solver.transfer_status()["local_samples"], 0)
+        with TemporaryDirectory() as folder:
+            checkpoint = Path(folder) / "guide.pt"
+            untouched = Path(folder) / "frozen.pt"
+            solver.save_checkpoint(checkpoint)
+            self.assertTrue(solver.transfer_status()["global_ready"])
+            self.assertEqual(solver.transfer_status()["global_samples"]
+                             + solver.transfer_status()["calibration_samples"], len(theta))
+
+            frozen = self.solver(checkpoint=checkpoint, frozen=True)
+            before = frozen.transfer_status()
+            guided = frozen.solve(theta)
+            self.assertGreater(guided["global_window_slots"], 0)
+            physical = self.physical(theta)
+            np.testing.assert_array_equal(guided["valid"], physical["valid"])
+            np.testing.assert_allclose(guided["c"], physical["c"], atol=3e-6, rtol=2e-6)
+            later = frozen.solve(theta + .001)
+            self.assertEqual(later["global_window_slots"], 0)
+            self.assertGreater(later["window_slots"], 0)
+            frozen.save_checkpoint(untouched)
+            self.assertEqual(frozen.transfer_status(), before)
+            self.assertEqual(frozen.guide.fingerprint(), solver.guide.fingerprint())
+            self.assertEqual(frozen.global_guide.fingerprint(), solver.global_guide.fingerprint())
+            original = torch.load(checkpoint, weights_only=True)["transfer"]
+            copy = torch.load(untouched, weights_only=True)["transfer"]
+            for a, b in ((original["local"], copy["local"]),
+                         (original["global"]["replay"], copy["global"]["replay"]),
+                         (original["global"]["calibration"], copy["global"]["calibration"])):
+                torch.testing.assert_close(a, b, equal_nan=True)
+            torch.testing.assert_close(original["global"]["radius"], copy["global"]["radius"])
+
+            resumed = self.solver(checkpoint=checkpoint)
+            solver.reset_history()
+            for batch in (theta, theta + .001):
+                a, b = solver.solve(batch), resumed.solve(batch)
+                self.assertEqual(a["n_eval"], b["n_eval"])
+                np.testing.assert_array_equal(a["c"], b["c"])
+            solver.finish()
+            resumed.finish()
+            self.assertEqual(resumed.guide.fingerprint(), solver.guide.fingerprint())
+            self.assertEqual(resumed.global_guide.fingerprint(), solver.global_guide.fingerprint())
+
     def test_reproducible_pso_and_reload(self):
         obs = self.observation("lvz")
         kwargs = dict(particles=24, iterations=8, seed=2025)

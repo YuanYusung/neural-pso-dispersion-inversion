@@ -114,28 +114,41 @@ class LiveBracketGuide(torch.nn.Module):
         self.radius = radius if self.radius is None else .5 * self.radius + .5 * radius
         self.first_width = first if self.first_width is None else .5 * self.first_width + .5 * first
 
-    def save(self, path, periods):
+    def save(self, path, periods, *, transfer=None):
         """Write a portable checkpoint using the original PSO state fields."""
         path = Path(path)
         with TemporaryDirectory(prefix=".guide-", dir=path.parent) as folder:
             temporary = Path(folder) / path.name
-            torch.save(dict(weights=self.state_dict(), optimizer=self.optimizer.state_dict(),
-                            radius=self.radius, first_width=self.first_width, calibration=self.calibration,
-                            optimizer_steps=self.steps, periods=torch.from_numpy(periods.copy())), temporary)
+            state = dict(weights=self.state_dict(), optimizer=self.optimizer.state_dict(),
+                         radius=self.radius, first_width=self.first_width, calibration=self.calibration,
+                         optimizer_steps=self.steps, periods=torch.from_numpy(periods.copy()))
+            if transfer is not None:
+                state["transfer"] = transfer
+            torch.save(state, temporary)
             temporary.replace(path)
+
+    @staticmethod
+    def read_checkpoint(path):
+        try:
+            return torch.load(path, map_location="cpu", weights_only=True)
+        except (OSError, pickle.UnpicklingError, RuntimeError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"cannot load a PSO guide checkpoint from {path}: {exc}") from exc
 
     @classmethod
     def load(cls, path, periods, device):
+        return cls.from_checkpoint(cls.read_checkpoint(path), periods, device)
+
+    @classmethod
+    def from_checkpoint(cls, state, periods, device):
         try:
-            state = torch.load(path, map_location="cpu", weights_only=True)
             archived_periods = state["periods"].numpy()
             weights = [state["weights"][f"weights.{i}"] for i in range(len(WEIGHT_SHAPES))]
             calibration = float(state["calibration"])
             steps = int(state["optimizer_steps"])
             radius, first = state["radius"], state["first_width"]
             optimizer = state["optimizer"]
-        except (OSError, pickle.UnpicklingError, RuntimeError, AttributeError, KeyError, TypeError, ValueError) as exc:
-            raise ValueError(f"cannot load a PSO guide checkpoint from {path}: {exc}") from exc
+        except (RuntimeError, AttributeError, KeyError, TypeError, ValueError) as exc:
+            raise ValueError(f"invalid PSO guide checkpoint: {exc}") from exc
         if not np.array_equal(archived_periods, periods):
             raise ValueError("checkpoint periods must equal the forward solver period grid")
         if any(not torch.is_tensor(weight) or weight.shape != shape or weight.dtype != torch.float32

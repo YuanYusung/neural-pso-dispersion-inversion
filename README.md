@@ -45,6 +45,23 @@ rayleigh-pso invert --backend cuda --input runs/example-inputs/lvz.npz \
 
 构建与运行默认使用当前目录的 `build/native`。在其他目录工作时，给相关命令传入同一个 `--native-dir`。可用 `--cxx` 和 `--nvcc` 指定编译器，用 `--cuda-threads` 设置每块线程数，默认 16。
 
+## 首代引导与跨格点回放
+
+`--replay local` 为 Local Guide 混合当前格点反馈与跨格点回放。`--replay both` 同时训练 Global Guide。在每个格点的第一代，已校准的 Global Guide 从当前模型预测整条曲线的搜索中心和半宽，FP64 内核按现有流程求根与回退。随后由 Local Guide 使用格点内的物理根历史。
+
+从空库启动时，首个格点的第一代用无提示物理搜索产生训练样本。引导就绪后，在线运行在每个新格点的首代留出一小部分粒子继续收集无提示标签，Global Guide 使用单独的样本校准搜索窗。检查点保存两条分支、训练及校准状态和相应回放池。省略 `--replay` 时从已有检查点恢复模式，旧检查点与新建求解器默认使用 `off`。
+
+```bash
+rayleigh-pso route --manifest runs/example-inputs/sites.json --order input \
+  --replay both --particles 64 --iterations 8 --output runs/replay-route
+
+rayleigh-pso invert --input runs/example-inputs/lvz.npz \
+  --checkpoint runs/replay-route/soft/guide_after.pt --frozen \
+  --particles 64 --iterations 8 --output runs/lvz-frozen
+```
+
+`--frozen` 固定权重、优化器、回放和校准状态，同时保留当前格点内的粒子历史。冻结盲测应从同一训练快照分别启动各留出格点。`examples/benchmark_replay.py` 支持 `audit`、`route`、`blind` 和 `all`。其清单在普通 `site` 与 `input` 之外为每格指定 `seed`，可用 `sha256` 核对观测文件。`blind` 使用 `--holdout` 指定保留格点，并按其余格点的原始种子顺序挑选训练格点。
+
 ## 输入与输出
 
 | 入口 | 输入 |

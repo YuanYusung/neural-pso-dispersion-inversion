@@ -9,15 +9,20 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from .guide import LiveBracketGuide
+from .global_guide import GlobalBracketGuide
+from .guide import LAYER_SIZES, LiveBracketGuide
 from .models import BOUNDS, DEFAULT_PRIOR, DEPTH, full_layers
 from .native import DEFAULT_NATIVE_DIR, library_name
+from .replay import ReplayBuffer
 
 
 UPDATE_EVERY = 4
 TRAIN_STEPS = 4
 FEEDBACK_PER_BATCH = 64
 LAYER_COUNT = len(DEPTH)
+REPLAY_MODES = ("off", "local", "both")
+LOCAL_REPLAY_CAPACITY = 4096
+TRANSFER_VERSION = 1
 
 
 def period_grid(periods):
@@ -64,8 +69,10 @@ class _PackedKernel:
 
 
 class _PackedBatch:
-    def __init__(self, kernel, size, guide=None):
+    def __init__(self, kernel, size, guide=None, *, frozen=False, local_replay=None, global_guide=None):
         self.kernel, self.size, self.guide = kernel, size, guide
+        self.frozen, self.local_replay, self.global_guide = frozen, local_replay, global_guide
+        self.global_pending = False
         self.device = kernel.device
         self.periods = kernel.periods
         self.count = len(self.periods)
@@ -148,7 +155,7 @@ class _PackedBatch:
 
     def solve(self, models, theta=None):
         self.generation += 1
-        frame = None
+        frame = global_frame = None
         if self.kernel.cuda:
             np.copyto(self.host_material.numpy(), models.transpose(2, 1, 0)[1:], casting="no")
             self.material.copy_(self.host_material, non_blocking=True)
@@ -167,6 +174,11 @@ class _PackedBatch:
                 center, width, radii = self.guide.hints(features, base, scale)
                 center = torch.where(known, center, torch.nan)
                 width = torch.where(known, width, torch.nan)
+        elif self.global_guide is not None and self.global_guide.ready:
+            center, width, radii = self.global_guide.hints(position)
+            if not self.frozen and self.size >= 8:
+                # Reserve some independent physical labels in each new swarm.
+                center[::16] = width[::16] = torch.nan
 
         # Preserve particle histories while grouping GPU work with similar recent counts.
         c_hint, w_hint = center, width
@@ -191,9 +203,12 @@ class _PackedBatch:
             self.last_work = work
         if self.guide is not None:
             valid = candidates.isfinite() & (candidates > 0.) & (candidates < vs[:, -1:])
-            if self.history is not None:
+            if not self.frozen and self.history is not None:
                 row = (self.feedback_positions + (self.generation - 2)) % self.size
                 frame = tuple(t.index_select(0, row) for t in (features, base, scale, candidates, valid & known))
+            elif not self.frozen and self.generation == 1 and self.global_guide is not None:
+                rows = ~hinted.any(1)
+                global_frame = position[rows], candidates[rows], valid[rows]
             self.history = self.fill_history(candidates, valid)
             self.previous_vs = vs.clone(memory_format=torch.contiguous_format)
             self.previous_theta = position if self.kernel.cuda else position.clone()
@@ -211,10 +226,15 @@ class _PackedBatch:
             evaluations, fallback_slots, window_slots = map(int, totals)
             kernel_seconds = timing
         valid = np.isfinite(curves) & (curves > 0.) & (curves < models[:, -1:, 2])
+        global_slots = window_slots if self.generation == 1 and self.global_guide is not None else 0
         return dict(c=np.where(valid, curves, np.nan), valid=valid, n_eval=evaluations,
-                    fallback_slots=fallback_slots, window_slots=window_slots, kernel_s=kernel_seconds), frame
+                    fallback_slots=fallback_slots, window_slots=window_slots, global_window_slots=global_slots,
+                    kernel_s=kernel_seconds), frame, global_frame
 
-    def feedback(self, frame):
+    def feedback(self, frame, global_frame):
+        if global_frame is not None and len(global_frame[0]):
+            self.global_guide.observe(*global_frame)
+            self.global_pending = True
         if frame is None:
             return
         self.pending.append(frame)
@@ -229,6 +249,14 @@ class _PackedBatch:
         self.pending.clear()
         if not arrays[-1].any():
             return
+        if self.local_replay is not None:
+            history = self.local_replay.sample(len(arrays[0]) // 2, self.device)
+            stride = 1 if self.generation <= 10 else 4
+            usable = arrays[-1][::stride].any(1)
+            self.local_replay.append(tuple(value[::stride][usable] for value in arrays))
+            if history:
+                recent = len(arrays[0]) - len(history[0])
+                arrays = tuple(torch.cat((past, current[-recent:])) for past, current in zip(history, arrays))
         self.guide.fit(*arrays, steps=TRAIN_STEPS)
         if self.kernel.cuda:
             torch.cuda.current_stream(self.device).synchronize()
@@ -236,6 +264,11 @@ class _PackedBatch:
 
     def finish(self):
         self.update()
+        if self.global_pending:
+            self.global_guide.fit()
+            if self.kernel.cuda:
+                torch.cuda.current_stream(self.device).synchronize()
+            self.global_pending = False
         return dict(optimizer_steps=self.updates * TRAIN_STEPS, updates=self.updates,
                     feedback_models=int(self.feedback_models), update_every_batches=UPDATE_EVERY,
                     sampled_models_per_batch=FEEDBACK_PER_BATCH)
@@ -245,11 +278,11 @@ class GuidedForward:
     """Solve consecutive batches with stable row-to-particle correspondence.
 
     Periods and the prior are fixed for this instance. Use reset_history()
-    between independent trajectories or grid cells to share only guide state.
+    between independent trajectories or grid cells to share guide and replay state.
     """
 
     def __init__(self, periods, *, backend="cpu", native_dir=DEFAULT_NATIVE_DIR, workers=8, cuda_threads=16,
-                 prior=DEFAULT_PRIOR, seed=2025, checkpoint=None):
+                 prior=DEFAULT_PRIOR, seed=2025, checkpoint=None, replay=None, frozen=False):
         if prior not in BOUNDS:
             raise ValueError(f"unknown model prior {prior!r}")
         if not isinstance(seed, int) or seed < 0:
@@ -257,9 +290,33 @@ class GuidedForward:
         self.periods, self.prior, self.backend = period_grid(periods), prior, backend
         self._kernel = _PackedKernel(self.periods, backend, native_dir, workers, cuda_threads)
         device = self._kernel.device
-        self.guide = LiveBracketGuide.cold(seed, device) if checkpoint is None else (
-            LiveBracketGuide.load(checkpoint, self.periods, device)
-        )
+        transfer = None
+        if checkpoint is None:
+            self.guide = LiveBracketGuide.cold(seed, device)
+        else:
+            archived = LiveBracketGuide.read_checkpoint(checkpoint)
+            self.guide = LiveBracketGuide.from_checkpoint(archived, self.periods, device)
+            transfer = archived.get("transfer")
+            if transfer is not None and (transfer.get("version") != TRANSFER_VERSION
+                                         or transfer.get("prior") != prior
+                                         or not np.array_equal(transfer["bounds"].numpy(), BOUNDS[prior])):
+                raise ValueError("checkpoint replay format or model prior does not match this solver")
+        self.replay_mode = ("off" if transfer is None else transfer["mode"]) if replay is None else replay
+        if self.replay_mode not in REPLAY_MODES:
+            raise ValueError(f"replay must be one of {REPLAY_MODES}")
+        self.frozen = frozen
+        self.local_replay = self.global_guide = None
+        if self.replay_mode != "off":
+            if transfer is None:
+                self.local_replay = ReplayBuffer(LOCAL_REPLAY_CAPACITY, seed % (1 << 64))
+            else:
+                count = len(self.periods)
+                shapes = ((count, LAYER_SIZES[0]),) + ((count,),) * 4
+                self.local_replay = ReplayBuffer.from_state(transfer["local"], shapes)
+        if self.replay_mode == "both":
+            self.global_guide = GlobalBracketGuide(self.periods, seed + 2, device)
+            if transfer is not None and transfer["global"] is not None:
+                self.global_guide.restore(transfer["global"])
         self._batch = None
 
     @property
@@ -269,6 +326,15 @@ class GuidedForward:
     @property
     def threads(self):
         return self._kernel.threads
+
+    def transfer_status(self):
+        global_guide = self.global_guide
+        return dict(replay=self.replay_mode, frozen=self.frozen,
+                    local_samples=0 if self.local_replay is None else len(self.local_replay),
+                    global_samples=0 if global_guide is None else len(global_guide.replay),
+                    calibration_samples=0 if global_guide is None else len(global_guide.calibration),
+                    global_steps=0 if global_guide is None else global_guide.steps,
+                    global_ready=global_guide is not None and global_guide.ready)
 
     def solve(self, theta):
         """Return independent copies of phase velocities and validity for one batch."""
@@ -283,12 +349,13 @@ class GuidedForward:
         models = full_layers(theta, self.prior)
         layer_s = perf_counter() - begin
         if self._batch is None:
-            self._batch = _PackedBatch(self._kernel, len(theta), self.guide)
+            self._batch = _PackedBatch(self._kernel, len(theta), self.guide, frozen=self.frozen,
+                                       local_replay=self.local_replay, global_guide=self.global_guide)
         begin = perf_counter()
-        result, frame = self._batch.solve(models, theta)
+        result, frame, global_frame = self._batch.solve(models, theta)
         forward_s = perf_counter() - begin
         begin = perf_counter()
-        self._batch.feedback(frame)
+        self._batch.feedback(frame, global_frame)
         return dict(result, layer_s=layer_s, forward_s=forward_s, training_s=perf_counter() - begin)
 
     def finish(self):
@@ -306,7 +373,14 @@ class GuidedForward:
     def save_checkpoint(self, path):
         """Flush pending feedback and save the guide and its optimizer."""
         self.finish()
-        self.guide.save(path, self.periods)
+        transfer = None
+        if self.local_replay is not None:
+            transfer = {
+                "version": TRANSFER_VERSION, "prior": self.prior, "bounds": torch.from_numpy(BOUNDS[self.prior]),
+                "mode": self.replay_mode, "local": self.local_replay.state_dict(),
+                "global": None if self.global_guide is None else self.global_guide.checkpoint(),
+            }
+        self.guide.save(path, self.periods, transfer=transfer)
 
 
 def solve_physical(models, periods, *, backend="cpu", native_dir=DEFAULT_NATIVE_DIR, workers=8, cuda_threads=16):
@@ -320,5 +394,5 @@ def solve_physical(models, periods, *, backend="cpu", native_dir=DEFAULT_NATIVE_
             or not np.all(models[..., 1] > models[..., 2]) or not np.all(models[..., 2:] > 0)):
         raise ValueError("expected 0.5 km layers over a half-space with positive Vs/density and Vp > Vs")
     kernel = _PackedKernel(periods, backend, native_dir, workers, cuda_threads)
-    result, _ = _PackedBatch(kernel, len(models)).solve(models)
+    result, _, _ = _PackedBatch(kernel, len(models)).solve(models)
     return result

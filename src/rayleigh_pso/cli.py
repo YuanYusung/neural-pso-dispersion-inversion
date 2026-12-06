@@ -9,7 +9,7 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from .forward import GuidedForward
+from .forward import GuidedForward, REPLAY_MODES
 from .inversion import (DEFAULT_ITERATIONS, DEFAULT_PARTICLES, DEFAULT_SEED, Observation, invert,
                         invert_route, write_json)
 from .models import BOUNDS, DEFAULT_PRIOR, N_PARAMETERS
@@ -26,6 +26,9 @@ def forward_options(parser):
     parser.add_argument("--prior", choices=BOUNDS, default=DEFAULT_PRIOR)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--checkpoint", type=Path, help="load a guide with the same solver period grid")
+    parser.add_argument("--replay", choices=REPLAY_MODES,
+                        help="enable Local replay or both guides (default: inherit checkpoint mode or off)")
+    parser.add_argument("--frozen", action="store_true", help="use stored guidance without training or replay writes")
     parser.add_argument("--output", type=Path, required=True, help="new result directory")
 
 
@@ -56,6 +59,7 @@ def run_forward(input_path, output, options):
                    weights_after=solver.guide.fingerprint(), optimizer_steps_total=solver.guide.steps,
                    training=training, equation_evaluations=int(arrays["n_eval"].sum()),
                    fallback_slots=int(arrays["fallback_slots"].sum()), window_slots=int(arrays["window_slots"].sum()),
+                   global_window_slots=int(arrays["global_window_slots"].sum()), transfer=solver.transfer_status(),
                    forward_s=float(arrays["forward_s"].sum()), kernel_s=float(arrays["kernel_s"].sum()),
                    layer_s=float(arrays["layer_s"].sum()), training_s=float(arrays["training_s"].sum()))
     write_json(output / "summary.json", summary)
@@ -108,7 +112,8 @@ def main(argv=None):
         torch.set_num_threads(1)
         torch.set_float32_matmul_precision("highest")
         options = {key: getattr(args, key) for key in
-                   ("backend", "native_dir", "workers", "cuda_threads", "prior", "seed", "checkpoint")}
+                   ("backend", "native_dir", "workers", "cuda_threads", "prior", "seed", "checkpoint", "replay",
+                    "frozen")}
         if args.command == "forward":
             run_forward(args.input, args.output, options)
         elif args.command == "invert":
