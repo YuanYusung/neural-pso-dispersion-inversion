@@ -6,6 +6,8 @@ from pathlib import Path
 import numpy as np
 from scipy.interpolate import BSpline
 
+from . import shen
+
 DEPTH = np.arange(0.0, 150.5, 0.5)
 N_PARAMETERS = 13
 PARAMETERS = ("sed_top_vs", "sed_thickness", "sed_bottom_vs", "crust_thickness",
@@ -15,16 +17,16 @@ DONG_BOUNDS = np.loadtxt(Path(__file__).parent / "data" / "dong_bounds.csv", del
 CONTINENTAL_BOUNDS = DONG_BOUNDS.copy()
 CONTINENTAL_BOUNDS[:4] = [[0.8, 2.0], [0.25, 10.0], [1.5, 3.7], [25.0, 75.0]]
 DEFAULT_PRIOR = "continental"
-BOUNDS = {"continental": CONTINENTAL_BOUNDS, "dong": DONG_BOUNDS}
+BOUNDS = {"continental": CONTINENTAL_BOUNDS, "dong": DONG_BOUNDS, shen.PRIOR: shen.BOUNDS}
 
 
 def physical_parameters(theta, prior=DEFAULT_PRIOR):
     theta = np.atleast_2d(np.asarray(theta, dtype=np.float64))
-    if theta.ndim != 2 or theta.shape[1] != N_PARAMETERS:
-        raise ValueError("theta must have shape [batch,13]")
+    box = BOUNDS[prior]
+    if theta.ndim != 2 or theta.shape[1] != len(box):
+        raise ValueError(f"theta must have shape [batch,{len(box)}]")
     if not np.all(np.isfinite(theta) & (theta >= 0) & (theta <= 1)):
         raise ValueError("theta must be finite and in the unit hypercube")
-    box = BOUNDS[prior]
     return box[:, 0] + theta * (box[:, 1] - box[:, 0])
 
 
@@ -67,8 +69,9 @@ def _profile(p, depth, spline_samples=60):
 
 
 def profile(theta, depth=DEPTH, prior=DEFAULT_PRIOR):
-    """Evaluate continuous Vs at depths in km; output [batch, depth]."""
-    return _profile(physical_parameters(theta, prior), depth)
+    """Evaluate Vs at depths in km; output [batch, depth]."""
+    p = physical_parameters(theta, prior)
+    return shen.profile(p, depth) if prior == shen.PRIOR else _profile(p, depth)
 
 
 def elastic_properties(vs, depth):
@@ -89,7 +92,9 @@ def _full_layers(p, spline_samples=60):
 
 
 def full_layers(theta, prior=DEFAULT_PRIOR, *, spline_samples=60):
-    """The 301-row 0.5 km Dong reference stack, with a terminal elastic half-space."""
+    """Layer thickness, Vp, Vs and density with a terminal elastic half-space."""
+    if prior == shen.PRIOR:
+        return shen.layers(physical_parameters(theta, prior))
     if spline_samples not in (30, 60):
         raise ValueError('Dong splines support 30 (published GRU demo) or 60 (common physical model) samples')
     return _full_layers(physical_parameters(theta, prior), spline_samples)

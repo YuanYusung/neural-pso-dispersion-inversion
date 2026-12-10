@@ -54,6 +54,14 @@ class ReplayBuffer:
         rows = torch.randperm(self.size, generator=self.generator)[:count].to(self.device)
         return tuple(value.index_select(0, rows).to(device) for value in self.values)
 
+    def evenly_spaced(self, count, device):
+        """Read a bounded snapshot without advancing the replay generator."""
+        count = min(count, self.size)
+        if count <= 0:
+            return ()
+        rows = torch.arange(count, device=self.device) * self.size // count
+        return tuple(value.index_select(0, rows).to(device) for value in self.values)
+
     def state_dict(self):
         return dict(capacity=self.capacity, keys=self.keys[:self.size].clone(),
                     values=tuple(value[:self.size].cpu().clone() for value in self.values),

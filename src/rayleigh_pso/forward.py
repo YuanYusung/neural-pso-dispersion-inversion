@@ -1,6 +1,7 @@
 """Forward Rayleigh dispersion with online bracket guidance."""
 
 import ctypes
+from math import isqrt
 from concurrent.futures import ThreadPoolExecutor
 from hashlib import sha256
 from pathlib import Path
@@ -10,8 +11,9 @@ import numpy as np
 import torch
 
 from .global_guide import GlobalBracketGuide
-from .guide import LAYER_SIZES, LiveBracketGuide
-from .models import BOUNDS, DEFAULT_PRIOR, DEPTH, N_PARAMETERS, full_layers, physical_parameters, spline_regions
+from .guide import (DEFAULT_GUIDE_ARCHITECTURE, GUIDE_ARCHITECTURES,
+                    LEGACY_GUIDE_ARCHITECTURE, LiveBracketGuide)
+from .models import BOUNDS, DEFAULT_PRIOR, DEPTH, N_PARAMETERS, full_layers, physical_parameters, shen, spline_regions
 from .native import DEFAULT_NATIVE_DIR, library_name
 from .replay import ReplayBuffer
 from .resident import ResidentPhysics
@@ -20,6 +22,7 @@ from .resident import ResidentPhysics
 MODELS_PER_FEEDBACK = 16
 LOCAL_UPDATE_MODELS = 256 * MODELS_PER_FEEDBACK
 GLOBAL_UPDATE_MODELS = 102400
+GLOBAL_HANDOFF_GENERATIONS = 8
 EARLY_REPLAY_MODELS = 10240
 TRAIN_STEPS = 4
 LAYER_COUNT = len(DEPTH)
@@ -41,11 +44,12 @@ def period_grid(periods):
 class PackedGroupVelocity:
     """Evaluate physical group velocities at supplied Rayleigh fundamental phase roots."""
 
-    def __init__(self, periods, *, workers=8, native_dir=DEFAULT_NATIVE_DIR, polish=True):
+    def __init__(self, periods, *, workers=8, native_dir=DEFAULT_NATIVE_DIR, polish=True, prior=DEFAULT_PRIOR):
         if not isinstance(workers, int) or workers < 1:
             raise ValueError("CPU workers must be a positive integer")
         self.periods, self.workers = period_grid(periods), workers
-        self.path = Path(native_dir).resolve() / library_name("cpu")
+        self.layer_count = shen.LAYER_COUNT if prior == shen.PRIOR else LAYER_COUNT
+        self.path = Path(native_dir).resolve() / library_name("cpu", prior=prior)
         library = ctypes.CDLL(str(self.path))
         entry = "run_packed_group_polished" if polish else "run_packed_group"
         self._launch = getattr(library, entry, None)
@@ -55,11 +59,11 @@ class PackedGroupVelocity:
         self._launch.restype = ctypes.c_int
 
     def solve(self, models, phase, *, validate=True):
-        """Return group velocities and work counts for dry, 301-row elastic models."""
+        """Return group velocities and work counts for dry elastic models."""
         models = np.ascontiguousarray(models, dtype=np.float64)
         phase = np.ascontiguousarray(phase, dtype=np.float64)
-        if models.ndim != 3 or models.shape[1:] != (LAYER_COUNT, 4) or not len(models):
-            raise ValueError("elastic models must have shape [batch, 301, 4]")
+        if models.ndim != 3 or models.shape[1:] != (self.layer_count, 4) or not len(models):
+            raise ValueError(f"elastic models must have shape [batch, {self.layer_count}, 4]")
         if phase.shape != (len(models), len(self.periods)):
             raise ValueError("phase roots must have shape [batch, group periods]")
         if validate:
@@ -79,11 +83,14 @@ class PackedGroupVelocity:
 
 
 class _PackedKernel:
-    def __init__(self, periods, backend, native_dir, workers, cuda_threads):
+    def __init__(self, periods, backend, native_dir, workers, cuda_threads, prior=DEFAULT_PRIOR):
         if not isinstance(workers, int) or workers < 1:
             raise ValueError("CPU workers must be a positive integer")
         if backend not in ("cpu", "cuda"):
             raise ValueError("backend must be cpu or cuda")
+        if prior == shen.PRIOR and backend != "cpu":
+            raise ValueError("the Shen land model requires the CPU backend")
+        self.layer_count = shen.LAYER_COUNT if prior == shen.PRIOR else LAYER_COUNT
         device, arch = torch.device("cpu"), None
         if backend == "cuda":
             if cuda_threads not in (8, 16, 32, 64):
@@ -93,9 +100,11 @@ class _PackedKernel:
             device = torch.device("cuda", torch.cuda.current_device())
             major, minor = torch.cuda.get_device_capability(device)
             arch = 10 * major + minor
-        self.path = Path(native_dir).resolve() / library_name(backend, arch)
+        self.path = Path(native_dir).resolve() / library_name(backend, arch, prior=prior)
         if not self.path.is_file():
             target = "cpu" if arch is None else f"cuda --arch {arch}"
+            if prior == shen.PRIOR:
+                target += f" --prior {prior}"
             raise FileNotFoundError(f"{self.path} is missing. Run rayleigh-pso build --backend {target} "
                                     "with the same --native-dir.")
         self.digest = sha256(self.path.read_bytes()).hexdigest()
@@ -136,13 +145,14 @@ class _PackedKernel:
             self.pack_layers.argtypes = [ctypes.c_void_p] * 4 + [ctypes.c_int] * 2
             self.pack_layers.restype = None
 
-    def elastic_models(self, theta, prior):
+    def elastic_models(self, theta, prior, *, out=None):
         params = np.ascontiguousarray(physical_parameters(theta, prior))
         crust, mantle = spline_regions(params, 60)
-        models = np.empty((len(theta), LAYER_COUNT, 4), dtype=np.float64)
-        args = (params, crust, mantle, models)
-        self.pack_layers(*(a.ctypes.data for a in args), len(theta), self.threads)
-        return models
+        if out is None or len(out) != len(params):
+            out = np.empty((len(params), LAYER_COUNT, 4), dtype=np.float64)
+        args = (params, crust, mantle, out)
+        self.pack_layers(*(a.ctypes.data for a in args), len(params), self.threads)
+        return out
 
 
 class _CudaWindows:
@@ -206,9 +216,9 @@ class _CudaWindows:
 class _OnlineResidualHead:
     """Adapt a local linear correction from each particle's solved model pairs."""
 
-    def __init__(self, size, count, device):
-        self.sensitivity = torch.zeros((size, count, N_PARAMETERS), dtype=torch.float64, device=device)
-        eye = torch.eye(N_PARAMETERS, dtype=torch.float64, device=device)
+    def __init__(self, size, count, device, parameters):
+        self.sensitivity = torch.zeros((size, count, parameters), dtype=torch.float64, device=device)
+        eye = torch.eye(parameters, dtype=torch.float64, device=device)
         self.covariance = (8. * eye).expand(size, -1, -1).clone()
         self.gaps = torch.zeros((size, count), dtype=torch.float64, device=device)
         self.mean_error = torch.zeros((size, 2), dtype=torch.float64, device=device)
@@ -259,18 +269,69 @@ class _OnlineResidualHead:
 class _OnlineTraining:
     """Keep model-based update budgets alongside the guides, across particle resets."""
 
-    def __init__(self, guide, local_replay, global_guide, device):
+    def __init__(self, guide, local_replay, global_guide, device, policy):
         self.guide, self.local_replay, self.global_guide, self.device = guide, local_replay, global_guide, device
+        if policy not in ("adaptive", "fixed"):
+            raise ValueError("training_policy must be adaptive or fixed")
+        self.policy = policy
+        self.cold_interval = self.warm_interval = LOCAL_UPDATE_MODELS
+        self.row_limit = self.global_row_limit = None
+        self.steady_rows = None
+        self.refresh_interval = self.warm_interval
+        self.needs_refresh = False
+        self.fit_models = 0
         self.local_models = self.global_models = 0
         self.global_pending = False
         self.pending = []
         self.updates = self.reverse_feedback_models = 0
         self.feedback_models = torch.zeros((), dtype=torch.int64, device=device)
 
-    def sample_count(self, size):
-        return (self.local_models + size) // MODELS_PER_FEEDBACK - self.local_models // MODELS_PER_FEEDBACK
+    @property
+    def capacity_aware(self):
+        return self.policy == "adaptive" and self.guide.architecture == DEFAULT_GUIDE_ARCHITECTURE
 
-    def observe(self, size, frame, global_frame, replay_stride):
+    def configure(self, size, iterations):
+        if self.policy == "fixed":
+            return
+        # Amortize updates over the planned search. Streaming callers use a rolling horizon.
+        horizon = 64 if iterations is None else iterations
+        updates = min(12, isqrt(horizon))
+        self.warm_interval = max(2048, (size * horizon + updates - 1) // updates)
+        self.refresh_interval = min(self.warm_interval, max(4096, self.warm_interval // 2))
+        self.cold_interval = max(128, min(2048, 2 * size))
+        self.row_limit = min(128, max(32, 3 * isqrt(size)))
+        self.steady_rows = self.row_limit
+        if self.capacity_aware:
+            # Spend the larger batches at bootstrap and when the brackets need repair.
+            self.row_limit = min(128, max(48, 4 * isqrt(size)))
+            self.refresh_interval = min(self.warm_interval, max(4096, 2 * self.warm_interval // 5))
+        self.needs_refresh = self.refresh_interval < self.warm_interval
+        self.global_row_limit = min(256, max(32, 4 * isqrt(size)))
+
+    @property
+    def interval(self):
+        if not self.guide.ready:
+            return self.cold_interval
+        return self.refresh_interval if self.needs_refresh else self.warm_interval
+
+    @property
+    def sample_limit(self):
+        return self.steady_rows if self.guide.ready and not self.needs_refresh else self.row_limit
+
+    @property
+    def sample_stride(self):
+        limit = self.sample_limit
+        if limit is None:
+            return MODELS_PER_FEEDBACK
+        return (self.interval + limit - 1) // limit
+
+    def sample_count(self, size):
+        stride = self.sample_stride
+        count = (self.local_models + size) // stride - self.local_models // stride
+        limit = self.sample_limit
+        return count if limit is None else min(count, limit)
+
+    def observe(self, size, frame, global_frame, replay_stride, result):
         self.global_models += size if self.global_guide is not None else 0
         if global_frame is not None and len(global_frame[0]):
             self.global_guide.observe(*global_frame)
@@ -278,9 +339,19 @@ class _OnlineTraining:
         if frame is not None:
             self.pending.append(frame)
             self.feedback_models += frame[0][-1].any(1).sum()
-        due, self.local_models = divmod(self.local_models + size, LOCAL_UPDATE_MODELS)
+        due, self.local_models = divmod(self.local_models + size, self.interval)
         if due and self.pending:
-            self.fit_local(due, replay_stride)
+            if self.capacity_aware and self.guide.ready:
+                hinted = int(result["window_slots"])
+                # Apply the measured pressure to the fit now. Hysteresis prevents
+                # oscillation when the fallback rate is near the decision boundary.
+                threshold = 4 if self.needs_refresh else 6
+                self.needs_refresh = not hinted or 100 * int(result["fallback_slots"]) > threshold * hinted
+            self.fit_local(due if self.policy == "fixed" else 1, replay_stride)
+            if not self.capacity_aware and self.refresh_interval < self.warm_interval:
+                # Read the existing device counters only at an update boundary.
+                hinted = int(result["window_slots"])
+                self.needs_refresh = not hinted or 20 * int(result["fallback_slots"]) > hinted
 
     def replace_training_pairs(self, arrays, first_recent):
         # Keep forward rows in replay and reserve the existing calibration tail.
@@ -302,7 +373,8 @@ class _OnlineTraining:
         if arrays[-1].any():
             first_recent = 0
             if self.local_replay is not None:
-                history = self.local_replay.sample(len(arrays[0]) // 2, self.device)
+                recent_feedback = self.capacity_aware and self.needs_refresh
+                history = self.local_replay.sample(len(arrays[0]) // (4 if recent_feedback else 2), self.device)
                 usable = arrays[-1][::replay_stride].any(1)
                 self.local_replay.append(tuple(value[::replay_stride][usable] for value in arrays))
                 if history:
@@ -312,7 +384,15 @@ class _OnlineTraining:
             augmented = self.device.type == "cpu" or self.guide.motion_scaled
             if augmented:
                 self.replace_training_pairs(arrays, first_recent)
-            self.guide.fit(*arrays, steps=TRAIN_STEPS * due, slope_weight=4. if augmented else 2.)
+            steps = TRAIN_STEPS * due
+            limit = self.sample_limit
+            if limit is not None:
+                if len(arrays[0]) > limit:
+                    rows = torch.arange(limit, device=self.device) * len(arrays[0]) // limit
+                    arrays = tuple(a.index_select(0, rows) for a in arrays)
+                steps = 2 if self.guide.ready and not self.needs_refresh else TRAIN_STEPS
+            self.fit_models += self.guide.training_count(len(arrays[0]))
+            self.guide.fit(*arrays, steps=steps, slope_weight=4. if augmented else 2.)
             if self.device.type == "cuda":
                 torch.cuda.current_stream(self.device).synchronize()
             self.updates += due
@@ -326,7 +406,14 @@ class _OnlineTraining:
         steps = self.global_guide.steps
         if steps and self.global_models < GLOBAL_UPDATE_MODELS:
             return
-        self.global_guide.fit()
+        if self.policy == "adaptive":
+            # Wait for a calibratable reservoir and enough physical work to pay for the fit.
+            if self.global_models < 2048 or len(self.global_guide.calibration) < 4:
+                return
+            count = min(48 if steps == 0 else 8, self.global_models // 256)
+            self.global_guide.fit(steps=count, batch_size=min(128, len(self.global_guide.replay)))
+        else:
+            self.global_guide.fit()
         if self.global_guide.steps != steps:
             if self.device.type == "cuda":
                 torch.cuda.current_stream(self.device).synchronize()
@@ -334,12 +421,13 @@ class _OnlineTraining:
             self.global_pending = False
 
     def counts(self):
-        return dict(optimizer_steps=self.guide.steps, updates=self.updates, feedback_models=int(self.feedback_models),
+        return dict(optimizer_steps=self.guide.steps, updates=self.updates, fit_models=self.fit_models,
+                    feedback_models=int(self.feedback_models),
                     reverse_feedback_models=self.reverse_feedback_models,
                     global_optimizer_steps=0 if self.global_guide is None else self.global_guide.steps)
 
     def state_dict(self, prior):
-        return dict(prior=prior, local_models=self.local_models, global_models=self.global_models,
+        return dict(prior=prior, policy=self.policy, local_models=self.local_models, global_models=self.global_models,
                     global_pending=self.global_pending, pending=[
                         (tuple(value.detach().cpu() for value in direct),
                          None if reverse is None else tuple(value.detach().cpu() for value in reverse))
@@ -350,10 +438,12 @@ class _OnlineTraining:
         if state is None or state["prior"] != prior:
             return
         local, global_ = state["local_models"], state["global_models"]
-        if not (isinstance(local, int) and 0 <= local < LOCAL_UPDATE_MODELS and
+        saved_policy = state.get("policy", "fixed")
+        if not (saved_policy in ("adaptive", "fixed") and isinstance(local, int) and local >= 0 and
+                (saved_policy == "adaptive" or local < LOCAL_UPDATE_MODELS) and
                 isinstance(global_, int) and global_ >= 0 and isinstance(state["global_pending"], bool)):
             raise ValueError("invalid checkpoint model budget")
-        self.local_models = local
+        self.local_models = local % LOCAL_UPDATE_MODELS if self.policy == "fixed" else local
         self.pending = [(tuple(value.to(self.device) for value in direct),
                          None if reverse is None else tuple(value.to(self.device) for value in reverse))
                         for direct, reverse in state["pending"]]
@@ -363,8 +453,9 @@ class _OnlineTraining:
 
 class _PackedBatch:
     def __init__(self, kernel, size, guide=None, *, frozen=False, global_guide=None, cuda_windows=None,
-                 resident_prior=None):
+                 resident_prior=None, training=None):
         self.kernel, self.size, self.guide = kernel, size, guide
+        self.training = training
         self.frozen, self.global_guide = frozen, global_guide
         self.cuda_windows = None if cuda_windows is None else _CudaWindows(cuda_windows, size)
         self.resident = None if resident_prior is None else ResidentPhysics(kernel, size, resident_prior)
@@ -390,13 +481,14 @@ class _PackedBatch:
         self.no_hints = self.raw.new_full(shape, torch.nan)
         self.generation = 0
         self.history = self.previous_theta = self.previous_vs = self.last_work = None
-        self.previous_roots = self.previous_valid = None
+        self.previous_roots = self.previous_valid = self.previous_global = None
+        self.global_share = self.periods.new_tensor(.65) if global_guide is not None and global_guide.refine else None
         self._inference_pool = None
         if (guide is not None and not kernel.cuda and cuda_windows is None and size >= 512
                 and kernel.threads >= 4 and torch.get_num_threads() == 1):
             self._inference_pool = ThreadPoolExecutor(max_workers=4, initializer=torch.init_num_threads)
         adapt = guide is not None and guide.motion_scaled and not frozen
-        self.residual_head = (_OnlineResidualHead(size, self.count, self.device)
+        self.residual_head = (_OnlineResidualHead(size, self.count, self.device, guide.parameter_count)
                               if adapt and (not kernel.cuda or self.resident is not None) else None)
         if guide is not None:
             self.fractions = self.periods.new_tensor([.06, .16, .32, .60])
@@ -404,16 +496,23 @@ class _PackedBatch:
             log_periods = self.periods.log()
             self.period_feature = (self.periods / 20.).log()[None, :, None]
             self.period_distance = (log_periods[:, None] - log_periods).abs()
-            self.feedback_positions = torch.arange((size + MODELS_PER_FEEDBACK - 1) // MODELS_PER_FEEDBACK,
-                                                   device=self.device)
+            capacity = (size + MODELS_PER_FEEDBACK - 1) // MODELS_PER_FEEDBACK
+            if training is not None and training.row_limit is not None:
+                capacity = min(size, training.row_limit)
+            self.feedback_positions = torch.arange(capacity, device=self.device)
 
     def features(self, theta, vs, base_theta, base_vs, base_roots, known):
         size = len(theta)
         history = torch.where(known, base_roots, .92 * base_vs[:, -1:])
         depths = history[..., None] * self.periods[None, :, None] * self.fractions
-        indices = (2. * depths).to(torch.int64).clamp(0, LAYER_COUNT - 1).reshape(size, -1)
-        new = vs.gather(1, indices).reshape(depths.shape)
-        old = base_vs.gather(1, indices).reshape(depths.shape)
+        if self.kernel.layer_count == shen.LAYER_COUNT:
+            z = depths.detach().numpy().reshape(size, -1).clip(0., shen.MAX_DEPTH)
+            new, old = (torch.from_numpy(shen.profile(physical_parameters(p.numpy(), shen.PRIOR), z))
+                        .reshape(depths.shape) for p in (theta, base_theta))
+        else:
+            indices = (2. * depths).to(torch.int64).clamp(0, LAYER_COUNT - 1).reshape(size, -1)
+            new = vs.gather(1, indices).reshape(depths.shape)
+            old = base_vs.gather(1, indices).reshape(depths.shape)
         change = (new - old) / old.clamp_min(1e-6)
         base = history * (1. + (change * self.coefficients).sum(-1).clamp(-.25, .25))
         scale = (.015 * history).clamp_min(.005)
@@ -428,7 +527,7 @@ class _PackedBatch:
         if self.device.type == "cpu":
             # The clamp bounds are exactly representable in both precisions.
             # Assemble directly in the guide's FP32 input format.
-            x = torch.empty((size, self.count, LAYER_SIZES[0]), dtype=torch.float32, device=self.device)
+            x = torch.empty((size, self.count, self.guide.input_size), dtype=torch.float32, device=self.device)
             return torch.cat(fields, dim=-1, out=x).clamp_(-8, 8), base, scale
         x = torch.cat(fields, dim=-1)
         return x.clamp(-8, 8).to(torch.float32), base, scale
@@ -452,7 +551,7 @@ class _PackedBatch:
         if self.diagnostics is not None:
             tensors += (self.diagnostics,)
         args = tuple(t.data_ptr() if t is not None else None for t in tensors)
-        args += (self.size, LAYER_COUNT, self.count, self.kernel.threads)
+        args += (self.size, self.kernel.layer_count, self.count, self.kernel.threads)
         if stream is None:
             start = perf_counter()
             status = self.kernel.launch(*args)
@@ -486,7 +585,7 @@ class _PackedBatch:
             ordered += (certified, previous)
         begin = perf_counter()
         status = dispatch(*(t.data_ptr() if t is not None else None for t in ordered),
-                          len(rows), LAYER_COUNT, self.count, self.kernel.threads)
+                          len(rows), self.kernel.layer_count, self.count, self.kernel.threads)
         elapsed = perf_counter() - begin
         if status:
             raise RuntimeError(f"ordered CPU fallback failed with status {status}")
@@ -570,9 +669,43 @@ class _PackedBatch:
         # Split independent rows while leaving ATen and online training single-threaded.
         return torch.cat(list(self._inference_pool.map(self._infer_rows, features.chunk(4))))
 
+    def bridge_windows(self, position, center, width, radii):
+        predicted, global_width, global_radii = self.global_guide.hints(position)
+        motion = (position - self.previous_theta).abs().amax(1, keepdim=True)
+        anchor = torch.where(self.previous_valid & self.previous_global.isfinite(),
+                             self.history - self.previous_global, 0.)
+        global_center = predicted + anchor * (1. - 4. * motion).clamp_min(0.)
+        self.previous_global = predicted if self.generation < GLOBAL_HANDOFF_GENERATIONS else None
+
+        valid_local = center.isfinite()
+        valid_global = global_center.isfinite()
+        decay = (GLOBAL_HANDOFF_GENERATIONS + 1 - self.generation) / (GLOBAL_HANDOFF_GENERATIONS - 1)
+        share = self.global_share * decay * (motion / .15).clamp_max(1.)
+        share = torch.where(valid_local, share, 1.)
+        share = torch.where(valid_global, share, 0.)
+        bridge = (center, global_center)
+        center = torch.lerp(torch.where(valid_local, center, global_center),
+                            torch.where(valid_global, global_center, center), share)
+        width = torch.lerp(torch.where(valid_local, width, global_width),
+                           torch.where(valid_global, global_width, width), share)
+        radii = global_radii if radii is None else torch.lerp(radii, global_radii, share).contiguous()
+        return center, width, radii, bridge
+
+    def observe_bridge(self, candidates, valid, bridge):
+        local, absolute = bridge
+        known = valid & local.isfinite() & absolute.isfinite()
+        delta = torch.where(known, absolute - local, 0.)
+        error = torch.where(known, candidates - local, 0.)
+        pairs = known[:, 1:] & known[:, :-1]
+        change = torch.diff(delta, dim=1) * pairs
+        cross = (delta[:, 0] * error[:, 0]).sum() + (change * torch.diff(error, dim=1)).sum()
+        energy = delta[:, 0].square().sum() + change.square().sum()
+        best = torch.where(energy > 1e-12, (cross / energy.clamp_min(1e-12)).clamp(0., 1.), self.global_share)
+        self.global_share.lerp_(best, .5)
+
     def guide_windows(self, position, vs):
         center = width = self.no_hints
-        radii = inputs = correction = None
+        radii = inputs = correction = bridge = None
         if self.history is not None:
             known = self.history.isfinite()
             features, base, scale = self.features(position, vs, self.previous_theta, self.previous_vs,
@@ -590,15 +723,21 @@ class _PackedBatch:
                     correction = step, local, neural
                 center = torch.where(known, center, torch.nan)
                 width = torch.where(known, width, torch.nan)
+            if self.previous_global is not None:
+                center, width, radii, bridge = self.bridge_windows(position, center, width, radii)
         elif self.global_guide is not None and self.global_guide.ready:
             center, width, radii = self.global_guide.hints(position)
+            if self.global_share is not None and GLOBAL_HANDOFF_GENERATIONS > 1:
+                self.previous_global = center.clone()
             if not self.frozen and self.size >= 8:
                 # Reserve some independent physical labels in each new swarm.
                 center[::16] = width[::16] = torch.nan
-        return center, width, radii, inputs, correction
+        return center, width, radii, inputs, correction, bridge
 
-    def remember(self, position, vs, candidates, valid, hinted, inputs, correction, feedback_count):
+    def remember(self, position, vs, candidates, valid, hinted, inputs, correction, bridge, feedback_count):
         frame = global_frame = None
+        if bridge is not None and self.previous_global is not None and self.guide.ready:
+            self.observe_bridge(candidates, valid, bridge)
         if correction is not None:
             step, local, neural = correction
             self.residual_head.observe(step, candidates, valid & self.previous_valid, local, neural)
@@ -606,20 +745,37 @@ class _PackedBatch:
             features, base, scale, known = inputs
             positions = self.feedback_positions[:feedback_count] * self.size // feedback_count
             row = (positions + (self.generation - 2)) % self.size
-            direct = tuple(t.index_select(0, row) for t in (features, base, scale, candidates, valid & known))
+            if self.training.row_limit is not None and feedback_count >= 4:
+                # Keep half the rotating sample representative. For the other half, compare
+                # two particles in each stratum using only roots already computed this generation.
+                n = feedback_count // 2
+                first = row[:n]
+                other = (first + self.size // (2 * feedback_count)) % self.size
+                pool = torch.cat((first, other))
+                usable = valid[pool] & known[pool]
+                errors = ((candidates[pool] - base[pool]).abs() / scale[pool]).masked_fill(~usable, -1.)
+                left, right = errors.amax(1).chunk(2)
+                row[:n] = torch.where(right > left, other, first)
+            label_valid = valid.index_select(0, row) & known.index_select(0, row)
+            if self.training.row_limit is not None:
+                motion = (position[row] - self.previous_theta[row]).abs().amax(1)
+                label_valid &= motion[:, None] >= 2e-6
+            direct = tuple(t.index_select(0, row) for t in (features, base, scale, candidates)) + (label_valid,)
             reverse = (None if self.previous_roots is None or len(row) < 4 else
                        self.reverse_feedback(row, position, vs, candidates, valid))
             frame = direct, reverse
         elif not self.frozen and self.generation == 1 and self.global_guide is not None:
-            rows = ~hinted.any(1)
+            rows = (~hinted.any(1)).nonzero().flatten()
+            limit = self.training.global_row_limit
+            if limit is not None and len(rows) > limit:
+                rows = rows[torch.arange(limit, device=self.device) * len(rows) // limit]
             global_frame = position[rows], candidates[rows], valid[rows]
         self.history = self.fill_history(candidates, valid)
         self.previous_vs = vs.clone(memory_format=torch.contiguous_format)
         self.previous_theta = position.clone() if not self.kernel.cuda or self.resident else position
-        if not self.kernel.cuda or self.resident is not None:
-            self.previous_valid = valid
-            if not self.frozen:
-                self.previous_roots = candidates.clone()
+        self.previous_valid = valid
+        if not self.frozen and (not self.kernel.cuda or self.resident is not None):
+            self.previous_roots = candidates.clone()
         return frame, global_frame
 
     def solve_resident(self, position, feedback_count):
@@ -628,7 +784,7 @@ class _PackedBatch:
         layer_start.record()
         vs = self.resident.pack(position)
         layer_end.record()
-        center, width, radii, inputs, correction = self.guide_windows(position, vs)
+        center, width, radii, inputs, correction, bridge = self.guide_windows(position, vs)
         guess = limits = spacing = motion = None
         if inputs is not None:
             _, base, _, _ = inputs
@@ -648,7 +804,8 @@ class _PackedBatch:
         hinted = center.isfinite()
         fallback = ((self.later == 1) | ((candidates - center).abs() > width)) & hinted
         fallback[:, 0] = torch.where(self.first != 0, self.first == 1, fallback[:, 0])
-        frame, global_frame = self.remember(position, vs, candidates, valid, hinted, inputs, correction, feedback_count)
+        frame, global_frame = self.remember(position, vs, candidates, valid, hinted, inputs, correction, bridge,
+                                            feedback_count)
         counts = self.raw.view(torch.int32).reshape(self.size, self.count, 6)[..., 2:4]
         slots = hinted.sum()
         result = dict(c=torch.where(valid, candidates, torch.nan), valid=valid, n_eval=counts.sum(),
@@ -670,7 +827,7 @@ class _PackedBatch:
             material = torch.from_numpy(models)
             vs = material[..., 2]
         position = None if theta is None else torch.from_numpy(theta).to(self.device)
-        center, width, radii, inputs, correction = self.guide_windows(position, vs)
+        center, width, radii, inputs, correction, bridge = self.guide_windows(position, vs)
 
         # Preserve particle histories while grouping GPU work with similar recent counts.
         c_hint, w_hint = center, width
@@ -689,22 +846,21 @@ class _PackedBatch:
             timing = self.launch(material, c_hint, w_hint, radii, stream)
         candidates = self.raw[..., 0]
         counts = self.raw.view(torch.int32).reshape(self.size, self.count, 6)
-        work = (counts[..., 2] + counts[..., 3]).sum(1)
         hinted = c_hint.isfinite()
         fallback = ((self.later == 1) | ((candidates - c_hint).abs() > w_hint)) & hinted
         fallback[:, 0] = torch.where(self.first != 0, self.first == 1, fallback[:, 0])
         if original_order is not None:
             candidates = candidates.index_select(0, original_order)
-            work = work.index_select(0, original_order)
-        if self.kernel.cuda:
-            self.last_work = work
         guide_valid = None
         if self.guide is not None:
             guide_valid = candidates.isfinite() & (candidates > 0.) & (candidates < vs[:, -1:])
             frame, global_frame = self.remember(position, vs, candidates, guide_valid, hinted, inputs, correction,
-                                                feedback_count)
-        totals = (work.sum(), fallback.sum(), hinted.sum())
+                                                bridge, feedback_count)
         if self.kernel.cuda:
+            work = (counts[..., 2] + counts[..., 3]).sum(1)
+            if self.guide is not None:
+                self.last_work = work if original_order is None else work.index_select(0, original_order)
+            totals = (work.sum(), fallback.sum(), hinted.sum())
             self.host_curves.copy_(candidates, non_blocking=True)
             self.host_counts.copy_(torch.stack(totals), non_blocking=True)
             stream.synchronize()
@@ -714,7 +870,12 @@ class _PackedBatch:
             kernel_seconds = start.elapsed_time(end) / 1000.
         else:
             curves = candidates.numpy()
-            evaluations, fallback_slots, window_slots = map(int, totals)
+            if self.diagnostics is None:
+                evaluations = int(counts[..., 2:4].sum())
+            else:
+                scan, refine, window = map(int, counts[..., 2:5].sum(dim=(0, 1)))
+                evaluations = scan + refine
+            fallback_slots, window_slots = int(fallback.sum()), int(hinted.sum())
             kernel_seconds = timing
         valid = (guide_valid.numpy().copy() if guide_valid is not None and not self.kernel.cuda else
                  np.isfinite(curves) & (curves > 0.) & (curves < models[:, -1:, 2]))
@@ -723,7 +884,6 @@ class _PackedBatch:
                       fallback_slots=fallback_slots, window_slots=window_slots, global_window_slots=global_slots,
                       kernel_s=kernel_seconds)
         if self.diagnostics is not None:
-            scan, refine, window = map(int, counts[..., 2:5].sum(dim=(0, 1)))
             per_model = self.diagnostics.sum(dim=1).numpy()
             result.update(scan_evaluations=scan, refine_evaluations=refine, window_evaluations=window,
                           fallback_evaluations=int(per_model[:, 0].sum()), reused_evaluations=int(per_model[:, 1].sum()),
@@ -739,11 +899,13 @@ class GuidedForward:
 
     def __init__(self, periods, *, backend="cpu", native_dir=DEFAULT_NATIVE_DIR, workers=8, cuda_threads=16,
                  prior=DEFAULT_PRIOR, seed=2025, checkpoint=None, replay=None, frozen=False, cuda_resident=False,
-                 group_periods=None):
+                 group_periods=None, training_policy=None, guide_architecture=None):
         if prior not in BOUNDS:
             raise ValueError(f"unknown model prior {prior!r}")
         if not isinstance(seed, int) or seed < 0:
             raise ValueError("guide seed must be a nonnegative integer")
+        if guide_architecture is not None and guide_architecture not in GUIDE_ARCHITECTURES:
+            raise ValueError(f"guide_architecture must be one of {tuple(GUIDE_ARCHITECTURES)}")
         self.periods, self.prior, self.backend = period_grid(periods), prior, backend
         self.group_periods = None
         if group_periods is not None:
@@ -754,9 +916,10 @@ class GuidedForward:
             if (np.any(self._group_columns == len(self.periods))
                     or not np.array_equal(self.periods[self._group_columns], self.group_periods)):
                 raise ValueError("group periods must be included in the phase solve grid")
-        self._kernel = _PackedKernel(self.periods, backend, native_dir, workers, cuda_threads)
+        self._kernel = _PackedKernel(self.periods, backend, native_dir, workers, cuda_threads, prior)
         if self.group_periods is not None:
-            self._group = PackedGroupVelocity(self.group_periods, workers=workers, native_dir=native_dir, polish=False)
+            self._group = PackedGroupVelocity(self.group_periods, workers=workers, native_dir=native_dir,
+                                              polish=False, prior=prior)
         if cuda_resident and (self._kernel.launch_resident is None or self._kernel.pack_device is None):
             raise ValueError("cuda_resident requires a CUDA backend and a CUDA library with resident solving")
         self.cuda_resident = cuda_resident
@@ -768,18 +931,34 @@ class GuidedForward:
             if ordered.has_diagnostics and ordered.launch_certified is not None:
                 self._compute, self._cuda_windows = ordered, self._kernel
         device = self._compute.device
-        transfer = model_budget = None
-        if checkpoint is None:
-            self.guide = LiveBracketGuide.cold(seed, device, motion_scaled=not self._compute.cuda or cuda_resident)
-        else:
+        archived = transfer = model_budget = None
+        if checkpoint is not None:
             archived = LiveBracketGuide.read_checkpoint(checkpoint)
-            self.guide = LiveBracketGuide.from_checkpoint(archived, self.periods, device)
             transfer = archived.get("transfer")
             model_budget = archived.get("model_budget")
+        if training_policy is None:
+            training_policy = (model_budget or {}).get("policy", "adaptive")
+        parameters = len(BOUNDS[prior])
+        if checkpoint is None:
+            if guide_architecture is None:
+                guide_architecture = (LEGACY_GUIDE_ARCHITECTURE if training_policy == "fixed"
+                                      else DEFAULT_GUIDE_ARCHITECTURE)
+            self.guide = LiveBracketGuide.cold(seed, device, architecture=guide_architecture,
+                                              motion_scaled=not self._compute.cuda or cuda_resident,
+                                              input_size=2 * parameters + 10)
+        else:
+            self.guide = LiveBracketGuide.from_checkpoint(archived, self.periods, device)
+            if self.guide.parameter_count != parameters:
+                raise ValueError("checkpoint guide inputs do not match the model prior")
             if transfer is not None and (transfer.get("version") != TRANSFER_VERSION
                                          or transfer.get("prior") != prior
                                          or not np.array_equal(transfer["bounds"].numpy(), BOUNDS[prior])):
                 raise ValueError("checkpoint replay format or model prior does not match this solver")
+            if (guide_architecture is None and "architecture" not in archived
+                    and training_policy == "adaptive" and not frozen):
+                guide_architecture = DEFAULT_GUIDE_ARCHITECTURE
+            if guide_architecture is not None:
+                self.guide = self.guide.expanded(guide_architecture, seed)
         self.replay_mode = ("off" if transfer is None else transfer["mode"]) if replay is None else replay
         if self.replay_mode not in REPLAY_MODES:
             raise ValueError(f"replay must be one of {REPLAY_MODES}")
@@ -791,16 +970,25 @@ class GuidedForward:
                 self.local_replay = ReplayBuffer(LOCAL_REPLAY_CAPACITY, seed % (1 << 64), device=replay_device)
             else:
                 count = len(self.periods)
-                shapes = ((count, LAYER_SIZES[0]),) + ((count,),) * 4
+                shapes = ((count, self.guide.input_size),) + ((count,),) * 4
                 self.local_replay = ReplayBuffer.from_state(transfer["local"], shapes, device=replay_device)
         if self.replay_mode == "both":
-            self.global_guide = GlobalBracketGuide(self.periods, seed + 2, device, replay_device=replay_device)
+            self.global_guide = GlobalBracketGuide(self.periods, seed + 2, device, replay_device=replay_device,
+                                                   refine=self.guide.architecture == DEFAULT_GUIDE_ARCHITECTURE,
+                                                   parameters=parameters)
             if transfer is not None and transfer["global"] is not None:
                 self.global_guide.restore(transfer["global"])
-        self._training = _OnlineTraining(self.guide, self.local_replay, self.global_guide, device)
+        self._training = _OnlineTraining(self.guide, self.local_replay, self.global_guide, device, training_policy)
+        self._planned_iterations = None
         self._training.restore(model_budget, prior)
         self._training_start = self._training.counts()
         self._batch = None
+        self._packed_layers = None
+
+    @classmethod
+    def from_observation(cls, observation, **options):
+        """Use the effective period grid of a phase or joint observation."""
+        return cls(observation.periods, group_periods=getattr(observation, "group_periods", None), **options)
 
     @property
     def kernel_sha256(self):
@@ -817,11 +1005,13 @@ class GuidedForward:
     def transfer_status(self):
         global_guide = self.global_guide
         return dict(replay=self.replay_mode, frozen=self.frozen,
+                    guide_architecture=self.guide.architecture,
                     local_samples=0 if self.local_replay is None else len(self.local_replay),
                     global_samples=0 if global_guide is None else len(global_guide.replay),
                     calibration_samples=0 if global_guide is None else len(global_guide.calibration),
                     global_steps=0 if global_guide is None else global_guide.steps,
-                    global_ready=global_guide is not None and global_guide.ready)
+                    global_ready=global_guide is not None and global_guide.ready,
+                    global_residual_ready=global_guide is not None and global_guide.residual_weights is not None)
 
     def solve(self, theta):
         """Return phase and, when requested, group velocities with validity masks."""
@@ -842,14 +1032,17 @@ class GuidedForward:
             result.update({key: start.elapsed_time(end) / 1000. for key, (start, end) in timings.items()})
             return result
         begin = perf_counter()
-        if self._cuda_windows is not None and self._compute.pack_layers is not None:
-            models = self._compute.elastic_models(theta, self.prior)
-        else:
+        if self._compute.pack_layers is None:
             models = full_layers(theta, self.prior)
+        else:
+            models = self._compute.elastic_models(theta, self.prior, out=self._packed_layers)
+            self._packed_layers = models
         layer_s = perf_counter() - begin
         if self._batch is None:
+            self._training.configure(len(theta), self._planned_iterations)
             self._batch = _PackedBatch(self._compute, len(theta), self.guide, frozen=self.frozen,
-                                       global_guide=self.global_guide, cuda_windows=self._cuda_windows)
+                                       global_guide=self.global_guide, cuda_windows=self._cuda_windows,
+                                       training=self._training)
         count = 0 if self.frozen else self._training.sample_count(len(theta))
         begin = perf_counter()
         result, frame, global_frame = self._batch.solve(models, theta, feedback_count=count)
@@ -859,7 +1052,7 @@ class GuidedForward:
         begin = perf_counter()
         if not self.frozen:
             stride = 1 if self._batch.generation * len(theta) <= EARLY_REPLAY_MODELS else 4
-            self._training.observe(len(theta), frame, global_frame, stride)
+            self._training.observe(len(theta), frame, global_frame, stride, result)
         return dict(result, layer_s=layer_s, forward_s=forward_s, training_s=perf_counter() - begin)
 
     def _add_group(self, models, result):
@@ -879,15 +1072,16 @@ class GuidedForward:
         if self._batch is not None and self._batch.size != len(theta):
             raise ValueError("batch size changed; call reset_history() before starting a new trajectory")
         if self._batch is None:
+            self._training.configure(len(theta), self._planned_iterations)
             self._batch = _PackedBatch(self._compute, len(theta), self.guide, frozen=self.frozen,
-                                       global_guide=self.global_guide, resident_prior=self.prior)
+                                       global_guide=self.global_guide, resident_prior=self.prior, training=self._training)
         count = 0 if self.frozen else self._training.sample_count(len(theta))
         result, frame, global_frame = self._batch.solve_resident(theta.detach().contiguous(), count)
         train_start, train_end = (torch.cuda.Event(enable_timing=True) for _ in range(2))
         train_start.record()
         if not self.frozen:
             stride = 1 if self._batch.generation * len(theta) <= EARLY_REPLAY_MODELS else 4
-            self._training.observe(len(theta), frame, global_frame, stride)
+            self._training.observe(len(theta), frame, global_frame, stride, result)
         train_end.record()
         return dict(result, training_events=(train_start, train_end))
 
@@ -903,12 +1097,17 @@ class GuidedForward:
                           gpu_fp32_evaluations=self._batch.gpu_fp32, gpu_fp64_evaluations=self._batch.gpu_fp64,
                           gpu_rejected_evaluations=self._batch.gpu_rejected_evaluations)
         return dict(counts, adapted_models=0 if head is None else int(head.selected),
-                    update_every_models=LOCAL_UPDATE_MODELS, models_per_feedback=MODELS_PER_FEEDBACK,
+                    policy=self._training.policy, update_every_models=self._training.interval,
+                    models_per_feedback=self._training.sample_stride, local_row_limit=self._training.row_limit,
+                    current_row_limit=self._training.sample_limit,
                     global_update_every_models=GLOBAL_UPDATE_MODELS, pending_models=self._training.local_models)
 
-    def reset_history(self):
+    def reset_history(self, *, iterations=None):
         """Finish the current trajectory and clear its particle histories."""
+        if iterations is not None and (not isinstance(iterations, int) or iterations < 1):
+            raise ValueError("iterations must be a positive integer")
         self.finish()
+        self._planned_iterations = iterations
         self._batch = None
         self._training_start = self._training.counts()
 
@@ -926,19 +1125,43 @@ class GuidedForward:
 
 
 def validate_elastic_grid(models):
-    if (not np.isfinite(models).all()
-            or not (np.all(models[:, :-1, 0] == .5) and np.all(models[:, -1, 0] == 0.))
+    h = models[:, :-1, 0]
+    if models.shape[1] == shen.LAYER_COUNT:
+        grid_ok = np.all(h >= 0.) and np.allclose(h.sum(axis=1), shen.MAX_DEPTH, rtol=0., atol=1e-10)
+    else:
+        grid_ok = np.all(h == .5)
+    if (not grid_ok or not np.all(models[:, -1, 0] == 0.) or not np.isfinite(models).all()
             or not np.all(models[..., 1] > models[..., 2]) or not np.all(models[..., 2:] > 0)):
-        raise ValueError("expected 0.5 km layers over a half-space with positive Vs/density and Vp > Vs")
+        raise ValueError("expected a supported elastic grid over a half-space with positive Vs/density and Vp > Vs")
 
 
-def solve_physical(models, periods, *, backend="cpu", native_dir=DEFAULT_NATIVE_DIR, workers=8, cuda_threads=16):
-    """Solve one 301-layer elastic batch with the packed solver and no guide."""
-    periods = period_grid(periods)
-    models = np.ascontiguousarray(models, dtype=np.float64)
-    if models.ndim != 3 or models.shape[1:] != (LAYER_COUNT, 4) or not len(models):
-        raise ValueError("elastic models must have shape [batch, 301, 4]")
-    validate_elastic_grid(models)
-    kernel = _PackedKernel(periods, backend, native_dir, workers, cuda_threads)
-    result, _, _ = _PackedBatch(kernel, len(models)).solve(models)
-    return result
+class PhysicalForward:
+    """Reuse the packed solver for independent batches on a fixed period grid."""
+
+    def __init__(self, periods, *, backend="cpu", native_dir=DEFAULT_NATIVE_DIR, workers=8, cuda_threads=16,
+                 prior=DEFAULT_PRIOR):
+        self.periods = period_grid(periods)
+        self._kernel_options = (backend, native_dir, workers, cuda_threads, prior)
+        self.layer_count = shen.LAYER_COUNT if prior == shen.PRIOR else LAYER_COUNT
+        self._batch = None
+
+    def solve(self, models):
+        """Solve a batch of elastic models without neural hints."""
+        models = np.ascontiguousarray(models, dtype=np.float64)
+        if models.ndim != 3 or models.shape[1:] != (self.layer_count, 4) or not len(models):
+            raise ValueError(f"elastic models must have shape [batch, {self.layer_count}, 4]")
+        validate_elastic_grid(models)
+        batch = self._batch
+        if batch is None or batch.size != len(models):
+            kernel = _PackedKernel(self.periods, *self._kernel_options) if batch is None else batch.kernel
+            self._batch = _PackedBatch(kernel, len(models))
+        result, _, _ = self._batch.solve(models)
+        return result
+
+
+def solve_physical(models, periods, *, backend="cpu", native_dir=DEFAULT_NATIVE_DIR, workers=8, cuda_threads=16,
+                   prior=DEFAULT_PRIOR):
+    """Solve one elastic batch with the packed solver and no guide."""
+    solver = PhysicalForward(periods, backend=backend, native_dir=native_dir, workers=workers,
+                             cuda_threads=cuda_threads, prior=prior)
+    return solver.solve(models)

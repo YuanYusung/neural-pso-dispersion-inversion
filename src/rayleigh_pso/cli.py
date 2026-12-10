@@ -10,13 +10,18 @@ import numpy as np
 import torch
 
 from .forward import GuidedForward, REPLAY_MODES
+from .guide import GUIDE_ARCHITECTURES
 from .inversion import (DEFAULT_ITERATIONS, DEFAULT_PARTICLES, DEFAULT_SEED, JointObservation, Observation, invert,
                         invert_route, write_json)
-from .models import BOUNDS, DEFAULT_PRIOR, N_PARAMETERS
+from .models import BOUNDS, DEFAULT_PRIOR
 from .native import CUDA_ARCHS, DEFAULT_NATIVE_DIR, build_native
 
 
 def forward_options(parser):
+    parser.add_argument("--guide-architecture", choices=GUIDE_ARCHITECTURES,
+                        help="Local Guide width x depth (adaptive default: 96x3, resumes recorded architectures)")
+    parser.add_argument("--training-policy", choices=("adaptive", "fixed"),
+                        help="online training budget (default: inherit checkpoint policy, otherwise adaptive)")
     parser.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
     parser.add_argument("--native-dir", type=Path, default=DEFAULT_NATIVE_DIR,
                         help="directory containing the built native libraries")
@@ -40,11 +45,13 @@ def run_forward(input_path, output, options):
         group_periods = data["group_periods"] if "group_periods" in data else None
     if theta.ndim == 2:
         theta = theta[None, :, :]
-    if theta.ndim != 3 or theta.shape[-1] != N_PARAMETERS or min(theta.shape) < 1:
-        raise ValueError("theta must have shape [batch, 13] or [batches, batch, 13]")
+    parameters = len(BOUNDS[options["prior"]])
+    if theta.ndim != 3 or theta.shape[-1] != parameters or min(theta.shape) < 1:
+        raise ValueError(f"theta must have shape [batch, {parameters}] or [batches, batch, {parameters}]")
     if not np.all(np.isfinite(theta) & (theta >= 0.) & (theta <= 1.)):
         raise ValueError("theta must be finite and in the unit hypercube")
     solver = GuidedForward(periods, group_periods=group_periods, **options)
+    solver.reset_history(iterations=len(theta))
     output.mkdir(parents=True, exist_ok=False)
     initial = solver.guide.fingerprint()
     started = perf_counter()
@@ -93,6 +100,7 @@ def main(argv=None):
     build = commands.add_parser("build", help="compile a local native solver")
     build.add_argument("--backend", choices=("cpu", "cuda"), default="cpu")
     build.add_argument("--native-dir", type=Path, default=DEFAULT_NATIVE_DIR)
+    build.add_argument("--prior", choices=BOUNDS, default=DEFAULT_PRIOR)
     build.add_argument("--arch", type=int, choices=CUDA_ARCHS, help="required CUDA architecture")
     build.add_argument("--cxx", help="CPU C++ compiler path (defaults to CXX or g++)")
     build.add_argument("--nvcc", help="CUDA compiler path (defaults to NVCC or nvcc)")
@@ -114,35 +122,33 @@ def main(argv=None):
 
     try:
         if args.command == "build":
-            print(build_native(args.backend, native_dir=args.native_dir, arch=args.arch, cxx=args.cxx, nvcc=args.nvcc))
+            print(build_native(args.backend, native_dir=args.native_dir, arch=args.arch, cxx=args.cxx, nvcc=args.nvcc,
+                               prior=args.prior))
             return
         torch.set_num_threads(1)
         torch.set_float32_matmul_precision("highest")
         options = {key: getattr(args, key) for key in
                    ("backend", "native_dir", "workers", "cuda_threads", "prior", "seed", "checkpoint", "replay",
-                    "frozen", "cuda_resident")}
+                    "frozen", "cuda_resident", "training_policy", "guide_architecture")}
         if args.command == "forward":
             run_forward(args.input, args.output, options)
         elif args.command == "invert":
             obs = Observation.load(args.input)
-            periods, group_periods = obs.periods, None
             if args.group_input is not None:
-                group = Observation.load(args.group_input)
-                group_periods = group.periods
-                periods = np.union1d(periods, group_periods)
-                obs = JointObservation(obs, group)
+                obs = JointObservation(obs, Observation.load(args.group_input))
             run = dict(particles=args.particles, iterations=args.iterations, seed=args.seed, output=args.output)
             if args.disba_phase:
-                if group_periods is None or args.backend != "cpu" or args.cuda_resident:
+                if not isinstance(obs, JointObservation) or args.backend != "cpu" or args.cuda_resident:
                     raise ValueError("--disba-phase requires a joint CPU inversion with --group-input")
-                if args.checkpoint is not None or args.replay is not None or args.frozen:
-                    raise ValueError("--disba-phase cannot use neural checkpoints or replay")
+                if (args.checkpoint is not None or args.replay is not None or args.frozen
+                        or args.training_policy or args.guide_architecture):
+                    raise ValueError("--disba-phase cannot use neural checkpoints, replay or training options")
                 from .disba_forward import DisbaGroupForward
-                with DisbaGroupForward(periods, group_periods, workers=args.workers,
+                with DisbaGroupForward(obs.periods, obs.group_periods, workers=args.workers,
                                        native_dir=args.native_dir, prior=args.prior) as solver:
                     result = invert(solver, obs, **run)
             else:
-                solver = GuidedForward(periods, group_periods=group_periods, **options)
+                solver = GuidedForward.from_observation(obs, **options)
                 result = invert(solver, obs, **run)
             _print_cell(args.input.stem, result.summary)
         else:

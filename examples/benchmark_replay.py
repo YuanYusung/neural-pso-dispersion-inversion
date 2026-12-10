@@ -13,9 +13,9 @@ from time import perf_counter
 import numpy as np
 import torch
 
-from rayleigh_pso.forward import GuidedForward, REPLAY_MODES, solve_physical
+from rayleigh_pso.forward import GuidedForward, PhysicalForward, REPLAY_MODES
 from rayleigh_pso.inversion import Observation, invert, write_json
-from rayleigh_pso.models import BOUNDS, DEFAULT_PRIOR, N_PARAMETERS, full_layers
+from rayleigh_pso.models import BOUNDS, DEFAULT_PRIOR, N_PARAMETERS, full_layers, shen
 from rayleigh_pso.native import DEFAULT_NATIVE_DIR
 
 
@@ -95,23 +95,27 @@ def physical_audit(sites, options, args):
            seed=sites[first]["seed"], output=directory)
     audit = GuidedForward(**options, checkpoint=directory / "guide_after.pt", frozen=True)
     rng = np.random.default_rng(596613)
-    with np.load(Path(__file__).with_name("reference_curves.npz"), allow_pickle=False) as ref:
-        examples = dict(zip(ref["cases"], ref["theta"]))
-    wide = rng.random((4096, N_PARAMETERS))
-    cases = {"wide": wide}
-    for case in ("lvz", "soft"):
-        cases[case] = np.clip(examples[case] + rng.normal(0., .08, (512, N_PARAMETERS)), 0., 1.)
-    near = rng.random((512, N_PARAMETERS))
-    near[:, 8:12] = .65 + .35 * near[:, 8:12]
-    near[:, 12] *= .12
+    if args.prior == shen.PRIOR:
+        cases = {"wide": shen.initial_positions(rng, 4096)}
+        near = shen.initial_positions(rng, 512)
+    else:
+        with np.load(Path(__file__).with_name("reference_curves.npz"), allow_pickle=False) as ref:
+            examples = dict(zip(ref["cases"], ref["theta"]))
+        cases = {"wide": rng.random((4096, N_PARAMETERS))}
+        for case in ("lvz", "soft"):
+            cases[case] = np.clip(examples[case] + rng.normal(0., .08, (512, N_PARAMETERS)), 0., 1.)
+        near = rng.random((512, N_PARAMETERS))
+        near[:, 8:12] = .65 + .35 * near[:, 8:12]
+    near[:, -1] *= .12
     cases["near_cutoff"] = near
 
+    physical = PhysicalForward(**{
+        key: options[key] for key in ("periods", "backend", "workers", "native_dir", "cuda_threads", "prior")
+    })
     table, samples = {}, {}
     for name, theta in cases.items():
         audit.reset_history()
-        ref = solve_physical(full_layers(theta, args.prior), **{
-            key: options[key] for key in ("periods", "backend", "workers", "native_dir", "cuda_threads")
-        })
+        ref = physical.solve(full_layers(theta, args.prior))
         guided = audit.solve(theta)
         common = ref["valid"] & guided["valid"]
         delta = np.abs(guided["c"] - ref["c"])
@@ -142,6 +146,7 @@ def main():
     parser.add_argument("--route-limit", type=int)
     parser.add_argument("--particles", type=int, default=1024)
     parser.add_argument("--iterations", type=int, default=100)
+    parser.add_argument("--training-policy", choices=("adaptive", "fixed"), default="adaptive")
     parser.add_argument("--guide-seed", type=int, default=2025)
     parser.add_argument("--prior", choices=BOUNDS, default=DEFAULT_PRIOR)
     parser.add_argument("--workers", type=int, default=8)
@@ -170,7 +175,7 @@ def main():
     if any(not np.isin(record["obs"].periods, periods).all() for record in sites.values()):
         parser.error("the training sites must cover the configured period grid")
     options = dict(periods=periods, prior=args.prior, workers=args.workers, backend=args.backend,
-                   cuda_threads=args.cuda_threads, native_dir=args.native_dir)
+                   cuda_threads=args.cuda_threads, native_dir=args.native_dir, training_policy=args.training_policy)
     args.output.mkdir(parents=True, exist_ok=False)
     write_json(args.output / "config.json", dict(host=platform.node(), platform=platform.platform(),
                numpy=np.__version__, torch=torch.__version__, periods=periods.tolist(),

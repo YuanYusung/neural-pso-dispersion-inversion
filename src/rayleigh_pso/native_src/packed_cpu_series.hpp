@@ -5,7 +5,7 @@
 
 namespace rayleigh_cpu {
 
-inline md::VarOut<double> small_layer_products(double p2, double q2, double p_arg, double q_arg) {
+inline md::VarOut<double> small_layer_products(double p2, double q2, double p_arg, double q_arg, double h) {
     // Evaluate the two cosine and two sinc series together, preserving the
     // coefficients and the multiply/FMA order of the scalar packed evaluator.
     const auto pair = [](double cosine, double sinc) {
@@ -26,7 +26,7 @@ inline md::VarOut<double> small_layer_products(double p2, double q2, double p_ar
     alignas(32) double values[4];
     _mm256_store_pd(values, packed);
     const double cp = values[0], cq = values[1];
-    const double w = .5*values[2], y = .5*values[3];
+    const double w = h*values[2], y = h*values[3];
     const double x = p2*w, z_value = q2*y;
     return {w, cp, 1., cp*cq, cp*y, cp*z_value, cq*w, cq*x, x*y, x*z_value, w*y, w*z_value};
 }

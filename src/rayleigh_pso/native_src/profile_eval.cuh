@@ -41,13 +41,18 @@ struct ProfileColumn {
     MD_HD double operator[](int layer) const { return data[layer * stride]; }
 };
 
-// This kernel specializes the common dry 301-layer, 0.5-km inversion grid.
-// The input tensor stores each material and layer across consecutive models.
 struct PackedProfile {
+#ifdef RAYLEIGH_SHEN_2016
+    static constexpr int L = 401;
+#else
     static constexpr int L = 301;
+#endif
     static constexpr int refinement = 1;
     ProfileColumn vp, vs, rho;
     const double *ka, *kb, *gammk, *irho, *irho2;
+#ifdef RAYLEIGH_SHEN_2016
+    ProfileColumn h;
+#endif
 };
 
 MD_HD double even_series(double z, double c1, double c2, double c3, double c4,
@@ -68,12 +73,12 @@ MD_HD double layer_sinc(double z) {
                        1./39916800., 1./6227020800., 1./1307674368000., 1./355687428096000.);
 }
 
-MD_HD VarOut<double> layer_products(double wavenumber, double ka, double kb) {
-    constexpr double thickness = .5;
+MD_HD VarOut<double> layer_products(double wavenumber, double ka, double kb, double thickness = .5) {
     const double p2 = (wavenumber+ka)*(wavenumber-ka);
     const double q2 = (wavenumber+kb)*(wavenumber-kb);
     if constexpr (RAYLEIGH_SMALL_LAYER) {
-        const double p_arg = .25 * p2, q_arg = .25 * q2;
+        const double h2 = thickness*thickness;
+        const double p_arg = h2 * p2, q_arg = h2 * q2;
         if (MD_FABS(p_arg) <= .5625 && MD_FABS(q_arg) <= .5625) {
             // Signed squared arguments cover cosine and cosh with one series.
             // The exponential attenuation is a common positive multiplier of
@@ -106,7 +111,11 @@ MD_HD double evaluate_packed(const PackedProfile &m, double omega, double c) {
     };
     for (int layer=last-1; layer>=0; --layer) {
         const double g = m.gammk[layer], material_rho = m.rho[layer];
+#ifdef RAYLEIGH_SHEN_2016
+        const auto products = layer_products(wvno, m.ka[layer], m.kb[layer], m.h[layer]);
+#else
         const auto products = layer_products(wvno, m.ka[layer], m.kb[layer]);
+#endif
         double out[5];
         dunkin_apply_fast(wvno2, g*wvno2, g, material_rho, products,
                           m.irho[layer], m.irho2[layer], e, out);

@@ -1,6 +1,7 @@
 """Global-best PSO and sequential transfer across observed dispersion curves."""
 
 from dataclasses import dataclass
+from functools import cached_property
 from hashlib import sha256
 import json
 from pathlib import Path
@@ -11,7 +12,7 @@ from time import perf_counter
 import numpy as np
 
 from .forward import GuidedForward, period_grid
-from .models import BOUNDS, DEFAULT_PRIOR, N_PARAMETERS
+from .models import BOUNDS, DEFAULT_PRIOR, shen
 from .native import DEFAULT_NATIVE_DIR
 
 
@@ -26,7 +27,7 @@ EVALUATION_DIAGNOSTICS = ("scan_evaluations", "refine_evaluations", "window_eval
 def _array_digest(arrays):
     digest = sha256()
     for array in arrays:
-        digest.update(array.tobytes())
+        digest.update(np.ascontiguousarray(array))
     return digest.hexdigest()
 
 
@@ -67,25 +68,42 @@ class JointObservation:
     phase: Observation
     group: Observation
 
+    @cached_property
+    def periods(self):
+        """Period grid needed to solve both sets of measurements."""
+        periods = np.union1d(self.phase.periods, self.group.periods)
+        periods.setflags(write=False)
+        return periods
+
+    @property
+    def group_periods(self):
+        return self.group.periods
+
     def fingerprint(self):
         return sha256((self.phase.fingerprint() + self.group.fingerprint()).encode("ascii")).hexdigest()
 
 
 def controls(seed, particles, iterations, prior):
     rng = np.random.default_rng(seed)
-    x = rng.uniform(size=(particles, N_PARAMETERS))
+    dimensions = len(BOUNDS[prior])
+    if prior == shen.PRIOR:
+        x = shen.initial_positions(rng, particles)
+    else:
+        x = rng.uniform(size=(particles, dimensions))
     # Initialize velocities in physical units and map them into the unit prior.
     velocity = rng.uniform(size=x.shape) / np.diff(BOUNDS[prior], axis=1).ravel()
-    uniforms = rng.uniform(size=(iterations - 1, 2, particles, N_PARAMETERS))
+    uniforms = rng.uniform(size=(iterations - 1, 2, particles, dimensions))
     return x, velocity, uniforms, _array_digest((x, velocity, uniforms))
 
 
 def wrms(c, valid, observation):
     """Reject any particle missing a period used in the objective."""
     # Preserve the PSO summation order of the original period-mask indexing.
-    residual = (np.asfortranarray(c) - observation.observed) / observation.sigma
+    residual = np.subtract(c, observation.observed, order="F")
+    np.divide(residual, observation.sigma, out=residual)
     complete = np.all(valid & np.isfinite(residual), axis=1)
-    return np.where(complete, np.sqrt(np.mean(residual**2, axis=1)), np.inf)
+    np.square(residual, out=residual)
+    return np.where(complete, np.sqrt(residual.mean(axis=1)), np.inf)
 
 
 def joint_wrms(c, valid, u, group_valid, observation):
@@ -172,7 +190,10 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
         output = Path(output)
         output.mkdir(parents=True, exist_ok=False)
 
-    solver.reset_history()
+    if isinstance(solver, GuidedForward):
+        solver.reset_history(iterations=iterations)
+    else:
+        solver.reset_history()
     weights_before = solver.guide.fingerprint()
     started = perf_counter()
     x, velocity, uniforms, control_sha256 = controls(seed, particles, iterations, solver.prior)
@@ -231,8 +252,14 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
         if generation + 1 < iterations:
             r1, r2 = uniforms[generation]
             velocity = inertia * velocity + cognitive * r1 * (personal - x) + social * r2 * (best_x - x)
-            proposal = x + velocity
-            x = np.where((proposal < 0) | (proposal > 1), proposal % 1, proposal)
+            if solver.prior == shen.PRIOR:
+                proposed = shen.feasible_step(x, x + velocity)
+                velocity = proposed - x
+                x = proposed
+            else:
+                x = x + velocity
+                outside = (x < 0.) | (x > 1.)
+                np.remainder(x, 1., out=x, where=outside)
         trace["elapsed_s"].append(perf_counter() - started)
 
     begin = perf_counter()
@@ -314,7 +341,7 @@ def dispersion_order(observations):
 def invert_route(sites, output, *, order="dispersion", seed=DEFAULT_SEED, particles=DEFAULT_PARTICLES,
                  iterations=DEFAULT_ITERATIONS, backend="cpu", native_dir=DEFAULT_NATIVE_DIR, workers=8,
                  cuda_threads=16, prior=DEFAULT_PRIOR, checkpoint=None, replay=None, frozen=False,
-                 cuda_resident=False, on_cell=None):
+                 cuda_resident=False, on_cell=None, training_policy=None, guide_architecture=None):
     """Run (site ID, Observation) pairs with one continually updated guide."""
     validate_run(particles, iterations, seed)
     sites = list(sites)
@@ -337,7 +364,8 @@ def invert_route(sites, output, *, order="dispersion", seed=DEFAULT_SEED, partic
 
     solver = GuidedForward(periods, backend=backend, native_dir=native_dir, workers=workers,
                            cuda_threads=cuda_threads, prior=prior, seed=seed, checkpoint=checkpoint,
-                           replay=replay, frozen=frozen, cuda_resident=cuda_resident)
+                           replay=replay, frozen=frozen, cuda_resident=cuda_resident,
+                           training_policy=training_policy, guide_architecture=guide_architecture)
     output = Path(output)
     output.mkdir(parents=True, exist_ok=False)
     seeds = {name: seed + i for i, name in enumerate(names)}
@@ -346,7 +374,7 @@ def invert_route(sites, output, *, order="dispersion", seed=DEFAULT_SEED, partic
         periods=periods.tolist(), adjacent_dispersion_distances=jumps, completed=[],
         backend=backend, threads=solver.threads, kernel_sha256=solver.kernel_sha256, prior=prior,
         initial_guide_weights=solver.guide.fingerprint(), particles=particles, iterations=iterations,
-        replay=solver.replay_mode, frozen=solver.frozen,
+        replay=solver.replay_mode, frozen=solver.frozen, guide_architecture=solver.guide.architecture,
         observations={name: obs.fingerprint() for name, obs in sites},
     )
     route_path = output / "route.json"

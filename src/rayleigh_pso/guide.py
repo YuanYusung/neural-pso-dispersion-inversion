@@ -12,16 +12,27 @@ from torch.nn import functional as F
 from .models import N_PARAMETERS
 
 
-LAYER_SIZES = (36, 64, 64, 2)
-WEIGHT_SHAPES = tuple(shape for din, dout in zip(LAYER_SIZES, LAYER_SIZES[1:])
-                      for shape in ((din, dout), (dout,)))
+GUIDE_INPUT_SIZE = 2 * N_PARAMETERS + 10
+GUIDE_ARCHITECTURES = {"64x2": (64, False), "96x2": (96, False), "64x3": (64, True), "96x3": (96, True)}
+LEGACY_GUIDE_ARCHITECTURE = "64x2"
+DEFAULT_GUIDE_ARCHITECTURE = "96x3"
+
+
+def _weight_shapes(architecture, input_size=GUIDE_INPUT_SIZE):
+    width, residual = GUIDE_ARCHITECTURES[architecture]
+    # Keep the original output head at indices 4 and 5 in all checkpoints.
+    shapes = ((input_size, width), (width,), (width, width), (width,), (width, 2), (2,))
+    return shapes + ((width, width), (width,)) if residual else shapes
 
 
 class LiveBracketGuide(torch.nn.Module):
     """Predict a residual center and positive half-width with an FP32 MLP."""
 
-    def __init__(self, weights, calibration, device, *, motion_scaled=False):
+    def __init__(self, weights, calibration, device, *, architecture=LEGACY_GUIDE_ARCHITECTURE, motion_scaled=False):
         super().__init__()
+        self.architecture = architecture
+        self.input_size = weights[0].shape[0]
+        self.parameter_count = (self.input_size - 10) // 2
         self.weights = torch.nn.ParameterList([
             torch.nn.Parameter(torch.from_numpy(weight.copy()).to(device)) for weight in weights
         ])
@@ -32,40 +43,84 @@ class LiveBracketGuide(torch.nn.Module):
         self.steps = 0
 
     @classmethod
-    def cold(cls, seed, device, *, motion_scaled=False):
+    def cold(cls, seed, device, *, architecture=LEGACY_GUIDE_ARCHITECTURE, motion_scaled=False,
+             input_size=GUIDE_INPUT_SIZE):
         rng = np.random.default_rng(seed)
-        weights = []
-        for din, dout in zip(LAYER_SIZES, LAYER_SIZES[1:]):
-            weights.extend((rng.normal(0, np.sqrt(2 / din), (din, dout)).astype(np.float32),
-                            np.zeros(dout, dtype=np.float32)))
-        weights[-2].fill(0)
-        return cls(weights, 1.0, device, motion_scaled=motion_scaled)
+        weights = [np.zeros(shape, dtype=np.float32) for shape in _weight_shapes(architecture, input_size)]
+        for i in (0, 2):
+            weight = weights[i]
+            weight[:] = rng.normal(0., np.sqrt(2 / len(weight)), weight.shape)
+        return cls(weights, 1., device, architecture=architecture, motion_scaled=motion_scaled)
+
+    def expanded(self, architecture, seed):
+        """Widen a trained guide and/or append an initially zero residual block."""
+        if architecture == self.architecture:
+            return self
+        old_width, old_residual = GUIDE_ARCHITECTURES[self.architecture]
+        width, residual = GUIDE_ARCHITECTURES[architecture]
+        if width < old_width or (old_residual and not residual):
+            raise ValueError(f"cannot shrink guide checkpoint from {self.architecture} to {architecture}")
+        weights = [np.zeros(shape, dtype=np.float32) for shape in _weight_shapes(architecture, self.input_size)]
+        rng = np.random.default_rng(seed)
+        # New channels see the inputs but start with zero contribution to the old heads.
+        if width > old_width:
+            for i in (0, 2):
+                extra = weights[i][:, old_width:]
+                extra[:] = rng.normal(0., np.sqrt(2 / len(extra)), extra.shape)
+        inherited = [tuple(slice(n) for n in weight.shape) for weight in self.weights]
+        for dest, source, region in zip(weights, self.weights, inherited):
+            dest[region] = source.detach().cpu().numpy()
+        guide = type(self)(weights, self.calibration, self.weights[0].device,
+                           architecture=architecture, motion_scaled=self.motion_scaled)
+        guide.steps = self.steps
+        guide.radius, guide.first_width, guide.absolute_radius = self.radius, self.first_width, self.absolute_radius
+        settings = {name: value for name, value in self.optimizer.param_groups[0].items() if name != "params"}
+        guide.optimizer.param_groups[0].update(settings)
+        for source, dest, region in zip(self.weights, guide.weights, inherited):
+            for name, value in self.optimizer.state.get(source, {}).items():
+                if torch.is_tensor(value) and value.shape == source.shape:
+                    padded = value.new_zeros(dest.shape)
+                    padded[region] = value
+                    guide.optimizer.state[dest][name] = padded
+                else:
+                    guide.optimizer.state[dest][name] = value.clone() if torch.is_tensor(value) else value
+        return guide
 
     @property
     def ready(self):
         return self.steps > 0 or self.radius is not None
 
     def forward(self, x):
-        w0, b0, w1, b1, w2, b2 = self.weights
+        w0, b0, w1, b1, out, output_bias, *residual = self.weights
+        if residual:
+            inference = not torch.is_grad_enabled()
+            for weight, shift in ((w0, b0), (w1, b1)):
+                x = (x @ weight).add_(shift)
+                gate = x.clamp(-35, 35).sigmoid_()
+                x = x.mul_(gate) if inference else x * gate
+            residual_weights, residual_bias = residual
+            h = (x @ residual_weights).add_(residual_bias)
+            return ((x + h * h.clamp(-35, 35).sigmoid()) @ out).add_(output_bias)
         if x.device.type == "cpu" and not torch.is_grad_enabled():
             # The hidden activations have no consumers after each inference layer.
             for weight, bias in ((w0, b0), (w1, b1)):
                 x = (x @ weight).add_(bias)
                 x.mul_(x.clamp(-35, 35).sigmoid_())
-            return (x @ w2).add_(b2)
+            return (x @ out).add_(output_bias)
         h = x @ w0 + b0
         h = h * torch.sigmoid(h.clamp(-35, 35))
         h = h @ w1 + b1
         h = h * torch.sigmoid(h.clamp(-35, 35))
-        return h @ w2 + b2
+        return h @ out + output_bias
 
     def condition_on_motion(self, x):
         if not self.motion_scaled:
             return x, None
         # The first block is 5*dtheta and the third is the change at four sampled depths.
-        motion = x[..., :N_PARAMETERS].abs().amax(dim=-1, keepdim=True).clamp_max(1.)
+        a = self.parameter_count
+        motion = x[..., :a].abs().amax(dim=-1, keepdim=True).clamp_max(1.)
         normalizer = motion.clamp_min(1e-5)
-        a, b, c = N_PARAMETERS, 2 * N_PARAMETERS, 2 * N_PARAMETERS + 4
+        b, c = 2 * a, 2 * a + 4
         if x.device.type == "cpu" and not torch.is_grad_enabled():
             conditioned = x.clone()
             conditioned[..., :a].div_(normalizer)
@@ -191,11 +246,14 @@ class LiveBracketGuide(torch.nn.Module):
             state = dict(weights=self.state_dict(), optimizer=self.optimizer.state_dict(),
                          radius=self.radius, first_width=self.first_width, calibration=self.calibration,
                          optimizer_steps=self.steps, periods=torch.from_numpy(periods.copy()),
-                         motion_scaled=self.motion_scaled, absolute_radius=self.absolute_radius)
+                         architecture=self.architecture, motion_scaled=self.motion_scaled,
+                         absolute_radius=self.absolute_radius)
             if transfer is not None:
                 state["transfer"] = transfer
             if model_budget is not None:
                 state["model_budget"] = model_budget
+            if self.input_size != GUIDE_INPUT_SIZE:
+                state["input_size"] = self.input_size
             torch.save(state, temporary)
             temporary.replace(path)
 
@@ -214,7 +272,14 @@ class LiveBracketGuide(torch.nn.Module):
     def from_checkpoint(cls, state, periods, device):
         try:
             archived_periods = state["periods"].numpy()
-            weights = [state["weights"][f"weights.{i}"] for i in range(len(WEIGHT_SHAPES))]
+            architecture = state.get("architecture", LEGACY_GUIDE_ARCHITECTURE)
+            input_size = state.get("input_size", GUIDE_INPUT_SIZE)
+            if not isinstance(input_size, int) or input_size < 12 or input_size % 2:
+                raise ValueError("invalid number of local guide inputs")
+            shapes = _weight_shapes(architecture, input_size)
+            if len(state["weights"]) != len(shapes):
+                raise ValueError("checkpoint weight count does not match guide architecture")
+            weights = [state["weights"][f"weights.{i}"] for i in range(len(shapes))]
             calibration = float(state["calibration"])
             steps = int(state["optimizer_steps"])
             radius, first = state["radius"], state["first_width"]
@@ -226,7 +291,7 @@ class LiveBracketGuide(torch.nn.Module):
         if not np.array_equal(archived_periods, periods):
             raise ValueError("checkpoint periods must equal the forward solver period grid")
         if any(not torch.is_tensor(weight) or weight.shape != shape or weight.dtype != torch.float32
-               or not weight.isfinite().all() for weight, shape in zip(weights, WEIGHT_SHAPES)):
+               or not weight.isfinite().all() for weight, shape in zip(weights, shapes)):
             raise ValueError("checkpoint contains invalid bracket-network weights")
         if not np.isfinite(calibration) or calibration <= 0 or steps < 0:
             raise ValueError("checkpoint contains invalid calibration or optimizer step count")
@@ -243,7 +308,8 @@ class LiveBracketGuide(torch.nn.Module):
             for field, shape in ((radius, (len(periods),)), (first, ())):
                 if not torch.is_tensor(field) or field.shape != shape or not (field.isfinite() & (field > 0)).all():
                     raise ValueError("checkpoint contains invalid nested bracket radii")
-        guide = cls([weight.numpy() for weight in weights], calibration, device, motion_scaled=motion_scaled)
+        guide = cls([weight.numpy() for weight in weights], calibration, device,
+                    architecture=architecture, motion_scaled=motion_scaled)
         guide.optimizer.load_state_dict(optimizer)
         guide.steps = steps
         if radius is not None:

@@ -5,6 +5,8 @@ from pathlib import Path
 import subprocess
 from tempfile import TemporaryDirectory
 
+from .models import BOUNDS, DEFAULT_PRIOR, shen
+
 
 SOURCE = Path(__file__).with_name("native_src")
 DEFAULT_NATIVE_DIR = Path("build/native")
@@ -33,6 +35,9 @@ int run_batch(const double *models, const double *periods, const unsigned char *
             {material+(interleaved ? 2 : field), stride},
             {material+(interleaved ? 3 : 2*field), stride},
             nullptr, nullptr, nullptr, nullptr, nullptr,
+#ifdef RAYLEIGH_SHEN_2016
+            {material+(interleaved ? 0 : 3*field), stride},
+#endif
         };
         first[row] = no_window;
         std::fill_n(cells+slot, count, DisbaCell{});
@@ -81,6 +86,7 @@ extern "C" int run_guided_cpu_interleaved_certified(const double *models, const 
                            batch, layers, count, threads, certified, prior_curve);
 }
 
+#ifndef RAYLEIGH_SHEN_2016
 static double interpolate_profile(const double *samples, double fraction) {
     const double q = std::clamp(fraction, 0., 1.) * 59.;
     const int lo = std::min(int(q), 58);
@@ -111,10 +117,17 @@ extern "C" void pack_elastic_profiles(const double *parameters, const double *cr
         }
     }
 }
+#endif
 '''
 
 
-def library_name(backend, arch=None):
+def library_name(backend, arch=None, *, prior=DEFAULT_PRIOR):
+    if prior not in BOUNDS:
+        raise ValueError(f"unknown model prior {prior!r}")
+    if prior == shen.PRIOR:
+        if backend == "cpu" and arch is None:
+            return "guided_cpu_shen2016.so"
+        raise ValueError("the Shen land model requires the CPU backend")
     if backend == "cpu" and arch is None:
         return "guided_cpu.so"
     if backend == "cuda" and arch in CUDA_ARCHS:
@@ -142,7 +155,7 @@ def cpu_translation_unit(work):
             header = header.replace(
                 branch,
                 branch + "\n#if defined(__AVX__) && defined(__FMA__)\n"
-                "            return rayleigh_cpu::small_layer_products(p2, q2, p_arg, q_arg);\n"
+                "            return rayleigh_cpu::small_layer_products(p2, q2, p_arg, q_arg, thickness);\n"
                 "#endif",
             )
         (work / filename).write_text(header.replace("__forceinline__ ", "inline "))
@@ -152,15 +165,18 @@ def cpu_translation_unit(work):
     return unit
 
 
-def build_native(backend="cpu", *, native_dir=DEFAULT_NATIVE_DIR, arch=None, cxx=None, nvcc=None):
+def build_native(backend="cpu", *, native_dir=DEFAULT_NATIVE_DIR, arch=None, cxx=None, nvcc=None,
+                 prior=DEFAULT_PRIOR):
     """Compile a host-local shared library and return its absolute path."""
-    destination = Path(native_dir).resolve() / library_name(backend, arch)
+    destination = Path(native_dir).resolve() / library_name(backend, arch, prior=prior)
     destination.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(prefix=".compile-", dir=destination.parent) as directory:
         work = Path(directory)
         if backend == "cpu":
             compiler = cxx or os.environ.get("CXX") or "g++"
             flags = ["-march=native", "-ffp-contract=off", "-fno-math-errno", "-fopenmp", "-fPIC"]
+            if prior == shen.PRIOR:
+                flags.append("-DRAYLEIGH_SHEN_2016")
             unit = cpu_translation_unit(work)
         else:
             compiler = nvcc or os.environ.get("NVCC") or "nvcc"

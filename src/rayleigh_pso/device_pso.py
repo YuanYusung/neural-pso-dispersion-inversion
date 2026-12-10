@@ -20,7 +20,7 @@ def invert_resident_group(solver, observation, seeds, *, particles, iterations, 
         validate_run(particles, iterations, seed)
     device = solver.device
     started = perf_counter()
-    solver.reset_history()
+    solver.reset_history(iterations=iterations)
     weights_before = solver.guide.fingerprint()
     cols = measurement_columns(solver.periods, observation)
     if not isinstance(cols, slice):

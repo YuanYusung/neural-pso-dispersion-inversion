@@ -12,7 +12,11 @@ struct Trace {
     double prepared_omega = 0.;
 
     explicit Trace(const double *model) :
-        medium{{model+1, 4}, {model+2, 4}, {model+3, 4}, ka, kb, gammk, irho, irho2} {
+        medium{{model+1, 4}, {model+2, 4}, {model+3, 4}, ka, kb, gammk, irho, irho2
+#ifdef RAYLEIGH_SHEN_2016
+               , {model, 4}
+#endif
+        } {
         for (int j=0; j<layers; ++j) {
             const double vs = medium.vs[j];
             ivp[j] = 1./medium.vp[j];

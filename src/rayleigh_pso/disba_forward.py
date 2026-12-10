@@ -31,7 +31,7 @@ class DisbaGroupForward:
         if (np.any(self._columns == len(self.periods))
                 or not np.array_equal(self.periods[self._columns], self.group_periods)):
             raise ValueError("group periods must be included in the phase solve grid")
-        self._group = PackedGroupVelocity(self.group_periods, workers=1, native_dir=native_dir)
+        self._group = PackedGroupVelocity(self.group_periods, workers=1, native_dir=native_dir, prior=prior)
         self.threads, self.prior = workers, prior
         self._group_solve = partial(self._group.solve, validate=False)
         self._phase_solver, self._dispersion_error = PhaseDispersion, DispersionError
