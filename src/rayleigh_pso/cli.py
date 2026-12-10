@@ -10,7 +10,7 @@ import numpy as np
 import torch
 
 from .forward import GuidedForward, REPLAY_MODES
-from .inversion import (DEFAULT_ITERATIONS, DEFAULT_PARTICLES, DEFAULT_SEED, Observation, invert,
+from .inversion import (DEFAULT_ITERATIONS, DEFAULT_PARTICLES, DEFAULT_SEED, JointObservation, Observation, invert,
                         invert_route, write_json)
 from .models import BOUNDS, DEFAULT_PRIOR, N_PARAMETERS
 from .native import CUDA_ARCHS, DEFAULT_NATIVE_DIR, build_native
@@ -23,6 +23,8 @@ def forward_options(parser):
     parser.add_argument("--workers", type=int, default=8, help="OpenMP workers for CPU solves")
     parser.add_argument("--cuda-threads", type=int, choices=(8, 16, 32, 64), default=16,
                         help="threads per block for CUDA solves")
+    parser.add_argument("--cuda-resident", action="store_true",
+                        help="keep model packing, physical solving, guides and PSO on CUDA")
     parser.add_argument("--prior", choices=BOUNDS, default=DEFAULT_PRIOR)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--checkpoint", type=Path, help="load a guide with the same solver period grid")
@@ -35,13 +37,14 @@ def forward_options(parser):
 def run_forward(input_path, output, options):
     with np.load(input_path, allow_pickle=False) as data:
         periods, theta = data["periods"], data["theta"]
+        group_periods = data["group_periods"] if "group_periods" in data else None
     if theta.ndim == 2:
         theta = theta[None, :, :]
     if theta.ndim != 3 or theta.shape[-1] != N_PARAMETERS or min(theta.shape) < 1:
         raise ValueError("theta must have shape [batch, 13] or [batches, batch, 13]")
     if not np.all(np.isfinite(theta) & (theta >= 0.) & (theta <= 1.)):
         raise ValueError("theta must be finite and in the unit hypercube")
-    solver = GuidedForward(periods, **options)
+    solver = GuidedForward(periods, group_periods=group_periods, **options)
     output.mkdir(parents=True, exist_ok=False)
     initial = solver.guide.fingerprint()
     started = perf_counter()
@@ -51,6 +54,8 @@ def run_forward(input_path, output, options):
     results[-1]["training_s"] += perf_counter() - begin
     wall_s = perf_counter() - started
     arrays = {key: np.stack([step[key] for step in results]) for key in results[0]}
+    if group_periods is not None:
+        arrays["group_periods"] = solver.group_periods
     np.savez_compressed(output / "forward.npz", periods=solver.periods, **arrays)
     solver.save_checkpoint(output / "guide_after.pt")
     summary = dict(batches=len(theta), models=theta.shape[0] * theta.shape[1], backend=solver.backend,
@@ -92,9 +97,11 @@ def main(argv=None):
     build.add_argument("--cxx", help="CPU C++ compiler path (defaults to CXX or g++)")
     build.add_argument("--nvcc", help="CUDA compiler path (defaults to NVCC or nvcc)")
     forward = commands.add_parser("forward", help="solve a sequence of model batches with online guidance")
-    forward.add_argument("--input", type=Path, required=True, help="NPZ with periods and theta")
+    forward.add_argument("--input", type=Path, required=True, help="NPZ with periods, theta and optional group_periods")
     single = commands.add_parser("invert", help="invert one observation using global-best PSO")
     single.add_argument("--input", type=Path, required=True, help="NPZ with periods, observed and sigma")
+    single.add_argument("--group-input", type=Path, help="joint CPU inversion with an additional group velocity NPZ")
+    single.add_argument("--disba-phase", action="store_true", help="use stock disba phase roots with packed group velocity")
     route = commands.add_parser("route", help="invert grid cells with a shared online guide")
     route.add_argument("--manifest", type=Path, required=True, help="JSON array of site IDs and observation paths")
     route.add_argument("--order", choices=("dispersion", "input"), default="dispersion")
@@ -113,14 +120,30 @@ def main(argv=None):
         torch.set_float32_matmul_precision("highest")
         options = {key: getattr(args, key) for key in
                    ("backend", "native_dir", "workers", "cuda_threads", "prior", "seed", "checkpoint", "replay",
-                    "frozen")}
+                    "frozen", "cuda_resident")}
         if args.command == "forward":
             run_forward(args.input, args.output, options)
         elif args.command == "invert":
             obs = Observation.load(args.input)
-            solver = GuidedForward(obs.periods, **options)
-            result = invert(solver, obs, particles=args.particles, iterations=args.iterations,
-                            seed=args.seed, output=args.output)
+            periods, group_periods = obs.periods, None
+            if args.group_input is not None:
+                group = Observation.load(args.group_input)
+                group_periods = group.periods
+                periods = np.union1d(periods, group_periods)
+                obs = JointObservation(obs, group)
+            run = dict(particles=args.particles, iterations=args.iterations, seed=args.seed, output=args.output)
+            if args.disba_phase:
+                if group_periods is None or args.backend != "cpu" or args.cuda_resident:
+                    raise ValueError("--disba-phase requires a joint CPU inversion with --group-input")
+                if args.checkpoint is not None or args.replay is not None or args.frozen:
+                    raise ValueError("--disba-phase cannot use neural checkpoints or replay")
+                from .disba_forward import DisbaGroupForward
+                with DisbaGroupForward(periods, group_periods, workers=args.workers,
+                                       native_dir=args.native_dir, prior=args.prior) as solver:
+                    result = invert(solver, obs, **run)
+            else:
+                solver = GuidedForward(periods, group_periods=group_periods, **options)
+                result = invert(solver, obs, **run)
             _print_cell(args.input.stem, result.summary)
         else:
             invert_route(route_inputs(args.manifest), args.output, order=args.order, particles=args.particles,

@@ -9,6 +9,18 @@ __host__ __device__ __forceinline__ double evaluate(const PackedProfile &, doubl
 __host__ __device__ __forceinline__ double coordinate_floor(const PackedProfile &) {
     return 16. * DBL_EPSILON;
 }
+#ifdef __CUDACC__
+struct WindowProfile;
+struct OrderedProfile;
+__host__ __device__ __forceinline__ double evaluate(const WindowProfile &, double, double);
+__host__ __device__ __forceinline__ double evaluate(const OrderedProfile &, double, double);
+__host__ __device__ __forceinline__ double coordinate_floor(const WindowProfile &) {
+    return 16. * DBL_EPSILON;
+}
+__host__ __device__ __forceinline__ double coordinate_floor(const OrderedProfile &) {
+    return 16. * DBL_EPSILON;
+}
+#endif
 }  // namespace md
 
 #include "common/physics.hpp"
@@ -79,7 +91,8 @@ MD_HD VarOut<double> layer_products(double wavenumber, double ka, double kb) {
                                     wavenumber, ka, kb, thickness);
 }
 
-MD_HD double evaluate(const PackedProfile &m, double omega, double c) {
+template<bool shape = false>
+MD_HD double evaluate_packed(const PackedProfile &m, double omega, double c) {
     const double wvno = omega/c, wvno2 = wvno*wvno;
     constexpr int last = PackedProfile::L-1;
     const double ka0 = m.ka[last], kb0 = m.kb[last], g0 = m.gammk[last];
@@ -107,7 +120,16 @@ MD_HD double evaluate(const PackedProfile &m, double omega, double c) {
         #pragma unroll
         for (int i=0; i<5; ++i) e[i] = out[i];
     }
+    if constexpr (shape) {
+        double norm2 = shape_small<double>();
+        for (double x : e) norm2 += x*x;
+        return e[0]/MD_SQRT(norm2);
+    }
     return e[0];
+}
+
+MD_HD double evaluate(const PackedProfile &m, double omega, double c) {
+    return evaluate_packed(m, omega, c);
 }
 
 }  // namespace md

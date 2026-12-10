@@ -10,7 +10,8 @@
 
 namespace disba_scan {
 
-__device__ inline double scan_floor(const md::PackedProfile &m, double &maximum) {
+template<class Profile>
+__device__ inline double scan_floor(const Profile &m, double &maximum) {
     double slowest = std::numeric_limits<double>::infinity();
     int index = -1;
     bool liquid = false;
@@ -44,7 +45,8 @@ __device__ inline double scan_floor(const md::PackedProfile &m, double &maximum)
 // Near cutoff several crossings can share one scan cell. For nonzero signed
 // brackets, v0.7.0's interpolation check falls back to interval halving.
 // Use those updates to select the same sub-bracket before tight refinement.
-__device__ inline double refine_cutoff(const md::PackedProfile &medium, double omega, double a, double b,
+template<class Profile>
+__device__ inline double refine_cutoff(const Profile &medium, double omega, double a, double b,
                             double fa, double fb, int &evaluations) {
     for (int i=1; i<99; ++i) {
         const double c = .5*(a+b);

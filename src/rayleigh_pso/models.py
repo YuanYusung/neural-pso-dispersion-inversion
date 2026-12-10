@@ -42,6 +42,15 @@ def _region(values, fraction):
     return lo + (q - idx) * (hi - lo)
 
 
+def spline_regions(p, samples):
+    """Sample the two splines including their shared boundary values."""
+    crust = p[:, 4:8] @ _basis(4, samples).T
+    mantle = p[:, 8:] @ _basis(5, samples).T
+    crust[:, 0] = p[:, 2]
+    mantle[:, 0] = crust[:, -1]
+    return crust, mantle
+
+
 def _profile(p, depth, spline_samples=60):
     # Reproduce Dong's 60-point-per-spline linear resampling, including transitions
     # from the sediment endpoint and crust endpoint to the next sampled coefficient.
@@ -50,10 +59,7 @@ def _profile(p, depth, spline_samples=60):
         raise ValueError("depth must be a finite vector on [0,150] km")
     top, sediment, bottom, crust = (p[:, i, None] for i in range(4))
     moho = sediment + crust
-    crust_samples = p[:, 4:8] @ _basis(4, spline_samples).T
-    mantle_samples = p[:, 8:] @ _basis(5, spline_samples).T
-    crust_samples[:, 0] = bottom[:, 0]
-    mantle_samples[:, 0] = crust_samples[:, -1]
+    crust_samples, mantle_samples = spline_regions(p, spline_samples)
     sed = top + (bottom - top) * (z / sediment)
     cryst = _region(crust_samples, (z - sediment) / crust)
     mantle = _region(mantle_samples, (z - moho) / (150 - moho))

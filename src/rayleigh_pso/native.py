@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 
 SOURCE = Path(__file__).with_name("native_src")
 DEFAULT_NATIVE_DIR = Path("build/native")
-CUDA_ARCHS = (80, 120)
+CUDA_ARCHS = (80, 86, 120)
 PACKED_FLAGS = ["-DRAYLEIGH_SMALL_LAYER=1", "-DRAYLEIGH_NORM_STRIDE=4"]
 
 
@@ -16,12 +16,15 @@ CPU_BATCH = r'''
 template<bool interleaved>
 int run_batch(const double *models, const double *periods, const unsigned char *requested,
               const double *center, const double *width, const double *radii, void *output,
-              unsigned char *first, unsigned char *later, int batch, int layers, int count, int threads) {
+              unsigned char *first, unsigned char *later, void *diagnostics,
+              int batch, int layers, int count, int threads,
+              const double *certified = nullptr, const double *prior_curve = nullptr) {
     if (batch < 1 || layers != md::PackedProfile::L || count < 1 || threads < 1) return 1;
     const auto field = static_cast<std::size_t>(batch)*layers;
     const int stride = interleaved ? 4 : 1;
     auto *cells = static_cast<DisbaCell *>(output);
-    #pragma omp parallel for num_threads(std::min(batch, threads)) schedule(dynamic, 8)
+    auto *work = static_cast<DisbaWork *>(diagnostics);
+    #pragma omp parallel for num_threads(std::min(batch, threads)) schedule(dynamic, 1)
     for (int row=0; row<batch; ++row) {
         const auto *material = models+static_cast<std::size_t>(row)*layers*stride;
         const auto slot = static_cast<std::size_t>(row)*count;
@@ -34,8 +37,10 @@ int run_batch(const double *models, const double *periods, const unsigned char *
         first[row] = no_window;
         std::fill_n(cells+slot, count, DisbaCell{});
         std::fill_n(later+slot, count, no_window);
+        if (work) std::fill_n(work+slot, count, DisbaWork{});
         solve_disba_row(medium, periods, requested+slot, center+slot, width+slot, count,
-                        cells+slot, first+row, later+slot, radii ? radii+slot : nullptr);
+                        cells+slot, first+row, later+slot, radii ? radii+slot : nullptr, work ? work+slot : nullptr,
+                        certified ? certified+slot : nullptr, prior_curve ? prior_curve+slot : nullptr);
     }
     return 0;
 }
@@ -45,7 +50,7 @@ extern "C" int run_guided_cpu(const double *models, const double *periods, const
                                const double *center, const double *width, const double *radii, void *output,
                                unsigned char *first, unsigned char *later, int batch, int layers, int count, int threads) {
     return run_batch<false>(models, periods, requested, center, width, radii, output,
-                            first, later, batch, layers, count, threads);
+                            first, later, nullptr, batch, layers, count, threads);
 }
 
 extern "C" int run_guided_cpu_interleaved(const double *models, const double *periods,
@@ -54,7 +59,57 @@ extern "C" int run_guided_cpu_interleaved(const double *models, const double *pe
                                            unsigned char *first, unsigned char *later,
                                            int batch, int layers, int count, int threads) {
     return run_batch<true>(models, periods, requested, center, width, radii, output,
-                           first, later, batch, layers, count, threads);
+                           first, later, nullptr, batch, layers, count, threads);
+}
+
+extern "C" int run_guided_cpu_interleaved_diagnostics(const double *models, const double *periods,
+                                                       const unsigned char *requested, const double *center,
+                                                       const double *width, const double *radii, void *output,
+                                                       unsigned char *first, unsigned char *later, void *diagnostics,
+                                                       int batch, int layers, int count, int threads) {
+    return run_batch<true>(models, periods, requested, center, width, radii, output,
+                           first, later, diagnostics, batch, layers, count, threads);
+}
+
+extern "C" int run_guided_cpu_interleaved_certified(const double *models, const double *periods,
+                                                     const unsigned char *requested, const double *center,
+                                                     const double *width, const double *radii, void *output,
+                                                     unsigned char *first, unsigned char *later, void *diagnostics,
+                                                     const double *certified, const double *prior_curve,
+                                                     int batch, int layers, int count, int threads) {
+    return run_batch<true>(models, periods, requested, center, width, radii, output, first, later, diagnostics,
+                           batch, layers, count, threads, certified, prior_curve);
+}
+
+static double interpolate_profile(const double *samples, double fraction) {
+    const double q = std::clamp(fraction, 0., 1.) * 59.;
+    const int lo = std::min(int(q), 58);
+    return samples[lo] + (q - lo) * (samples[lo+1] - samples[lo]);
+}
+
+extern "C" void pack_elastic_profiles(const double *parameters, const double *crust_samples,
+                                       const double *mantle_samples, double *out, int batch, int threads) {
+    constexpr int layers = md::PackedProfile::L;
+    #pragma omp parallel for num_threads(std::min(batch, threads)) schedule(static)
+    for (int i = 0; i < batch; ++i) {
+        const double *p = parameters + 13*i;
+        const double *crust = crust_samples + 60*i;
+        const double *mantle = mantle_samples + 60*i;
+        const double moho = p[1] + p[3];
+        for (int j = 0; j < layers; ++j) {
+            const double z = .5*j;
+            double vs;
+            if (z <= p[1]) vs = p[0] + (p[2] - p[0]) * (z / p[1]);
+            else if (z <= moho) vs = interpolate_profile(crust, (z - p[1]) / p[3]);
+            else vs = interpolate_profile(mantle, (z - moho) / (150. - moho));
+            double *layer = out + (static_cast<std::size_t>(i)*layers + j)*4;
+            layer[0] = j == layers-1 ? 0. : .5;
+            layer[1] = z < 120. ? .9409 + vs * (2.0947 + vs * (-.8206 + vs * (.2683 - .0251 * vs))) : 1.789 * vs;
+            layer[2] = vs;
+            layer[3] = z < 120. ? 1.22679 + vs * (1.53201 + vs * (-.83668 + vs * (.20673 - .01656 * vs)))
+                               : 3.42 + (vs - 4.5) / 4.5;
+        }
+    }
 }
 '''
 
@@ -64,7 +119,8 @@ def library_name(backend, arch=None):
         return "guided_cpu.so"
     if backend == "cuda" and arch in CUDA_ARCHS:
         return f"guided_sm{arch}.so"
-    raise ValueError("use backend cpu without an architecture, or cuda with architecture 80 or 120")
+    architectures = ", ".join(map(str, CUDA_ARCHS))
+    raise ValueError(f"use backend cpu without an architecture, or cuda with one of {architectures}")
 
 
 def cpu_translation_unit(work):
@@ -91,7 +147,8 @@ def cpu_translation_unit(work):
             )
         (work / filename).write_text(header.replace("__forceinline__ ", "inline "))
     unit = work / "guided_cpu.cpp"
-    unit.write_text("#include <cstddef>\n" + rows.replace("__device__ ", "") + CPU_BATCH)
+    unit.write_text("#include <cstddef>\n" + rows.replace("__device__ ", "") + CPU_BATCH
+                    + '\n#include "packed_group.hpp"\n')
     return unit
 
 

@@ -20,7 +20,7 @@ WIDTH_SCALE = .04
 class GlobalBracketGuide(nn.Module):
     """Learn absolute phase velocities and half-widths on one period grid."""
 
-    def __init__(self, periods, seed, device):
+    def __init__(self, periods, seed, device, *, replay_device="cpu"):
         super().__init__()
         self.count, self.device = len(periods), device
         with torch.random.fork_rng(devices=[]):
@@ -29,8 +29,8 @@ class GlobalBracketGuide(nn.Module):
                                          nn.Linear(128, 128), nn.SiLU(), nn.Linear(128, 2 * self.count))
         self.network.to(device)
         self.optimizer = torch.optim.Adam(self.network.parameters(), lr=.002, foreach=True)
-        self.replay = ReplayBuffer(GLOBAL_CAPACITY, seed % (1 << 64))
-        self.calibration = ReplayBuffer(CALIBRATION_CAPACITY, (seed + 1) % (1 << 64))
+        self.replay = ReplayBuffer(GLOBAL_CAPACITY, seed % (1 << 64), device=replay_device)
+        self.calibration = ReplayBuffer(CALIBRATION_CAPACITY, (seed + 1) % (1 << 64), device=replay_device)
         self.steps = 0
         self.window_scale = self.radius = None
 
@@ -115,8 +115,8 @@ class GlobalBracketGuide(nn.Module):
         self.optimizer.load_state_dict(state["optimizer"])
         self.steps = state["steps"]
         shapes = ((N_PARAMETERS,), (self.count,), (self.count,))
-        self.replay = ReplayBuffer.from_state(state["replay"], shapes)
-        self.calibration = ReplayBuffer.from_state(state["calibration"], shapes)
+        self.replay = ReplayBuffer.from_state(state["replay"], shapes, device=self.replay.device)
+        self.calibration = ReplayBuffer.from_state(state["calibration"], shapes, device=self.calibration.device)
         window_scale, radius = state["window_scale"], state["radius"]
         if (window_scale is None) != (radius is None):
             raise ValueError("incomplete global window calibration")

@@ -9,16 +9,64 @@ struct DisbaCell {
     int window_tightened = 0;
 };
 
+struct DisbaWork {
+    int fallback_calls = 0;
+    int reused_calls = 0;
+    int cutoff_brackets = 0;
+};
+
 enum FirstWindow : unsigned char { no_window, window_failed, window_accepted };
 constexpr double disba_dc = .005;
+constexpr double full_tolerance = 1e-10;
+#if defined(__CUDACC__)
+constexpr bool reuse_first_probes = false;
+constexpr double min_adjacent_radius = .001;
+#else
+constexpr bool reuse_first_probes = true;
+constexpr double min_adjacent_radius = 2e-7;
+#endif
 
-__device__ double refine_disba_bracket(const md::PackedProfile &medium, double omega, double a, double b,
-                            double fa, double fb, double center, double width, DisbaCell &cell) {
+struct FirstProbeCache {
+    static constexpr int capacity = 16;
+    double speeds[capacity], values[capacity];
+    int size = 0, next = 0;
+};
+
+template<class Profile>
+__device__ double scan_probe(const Profile &medium, double omega, double speed, DisbaCell &cell,
+                     FirstProbeCache *cache, DisbaWork *work, bool window, bool fallback) {
+    if (cache) {
+        for (int i=0; i<cache->size; ++i) {
+            if (speed == cache->speeds[i]) {
+                if (work) ++work->reused_calls;
+                return cache->values[i];
+            }
+        }
+    }
+    const double value = md::evaluate(medium, omega, speed);
+    ++cell.scan_calls;
+    if (window) ++cell.window_probes;
+    if (work && fallback) ++work->fallback_calls;
+    if (cache) {
+        cache->speeds[cache->next] = speed;
+        cache->values[cache->next] = value;
+        cache->next = (cache->next+1) % FirstProbeCache::capacity;
+        if (cache->size < FirstProbeCache::capacity) ++cache->size;
+    }
+    return value;
+}
+
+template<class Profile>
+__device__ double refine_disba_bracket(const Profile &medium, double omega, double a, double b,
+                            double fa, double fb, double center, double width, DisbaCell &cell,
+                            DisbaWork *work) {
     if (fa == 0.) return a;
     if (fb == 0.) return b;
     const double cutoff = medium.vs[medium.L-1];
-    if ((a < cutoff) != (b < cutoff))
+    if ((a < cutoff) != (b < cutoff)) {
+        if (work) ++work->cutoff_brackets;
         return disba_scan::refine_cutoff(medium, omega, a, b, fa, fb, cell.refine_calls);
+    }
     if (b < a) {
         const double old_a = a, old_fa = fa;
         a = b;
@@ -50,19 +98,19 @@ __device__ double refine_disba_bracket(const md::PackedProfile &medium, double o
             }
         }
     }
-    return md::refine_root(medium, omega, a, b, fa, fb, 1e-10, cell.refine_calls);
+    return md::refine_root(medium, omega, a, b, fa, fb, full_tolerance, cell.refine_calls);
 }
 
-__device__ double first_window_root(const md::PackedProfile &medium, double omega, double floor, double floor_value,
-                         double maximum, double center, double width, DisbaCell &cell) {
+template<class Profile>
+__device__ double first_window_root(const Profile &medium, double omega, double floor, double floor_value,
+                         double maximum, double center, double width, DisbaCell &cell,
+                         FirstProbeCache *cache, DisbaWork *work) {
     double a = fmax(floor, center-width);
     const double upper = fmin(maximum, center+width);
     if (!(a < upper && upper < medium.vs[medium.L-1]) || floor_value == 0.) return NAN;
 
     auto probe = [&](double speed) {
-        ++cell.scan_calls;
-        ++cell.window_probes;
-        return md::evaluate(medium, omega, speed);
+        return scan_probe(medium, omega, speed, cell, cache, work, true, false);
     };
     const bool lower_sign = floor_value < 0.;
     double fa = a == floor ? floor_value : probe(a);
@@ -85,7 +133,7 @@ __device__ double first_window_root(const md::PackedProfile &medium, double omeg
         const double fb = b == upper ? upper_value : probe(b);
         if (!std::isfinite(fb)) return NAN;
         if (fb == 0. || ((fa < 0.) != (fb < 0.))) {
-            return refine_disba_bracket(medium, omega, a, b, fa, fb, NAN, NAN, cell);
+            return refine_disba_bracket(medium, omega, a, b, fa, fb, NAN, NAN, cell, work);
         }
         a = b;
         fa = fb;
@@ -93,9 +141,10 @@ __device__ double first_window_root(const md::PackedProfile &medium, double omeg
     return NAN;
 }
 
-__device__ double predicted_disba_root(const md::PackedProfile &medium, double omega, double floor, double initial_sign,
+template<class Profile>
+__device__ double predicted_disba_root(const Profile &medium, double omega, double floor, double initial_sign,
                             double previous, double prediction, double radius, DisbaCell &cell,
-                            unsigned char &state) {
+                            unsigned char &state, DisbaWork *work) {
     const double ceiling = .99*medium.vs[medium.L-1];
     if (!(floor < prediction && prediction < ceiling && previous < ceiling)
         || std::abs(prediction-previous) > .16 || initial_sign == 0.) return NAN;
@@ -110,14 +159,16 @@ __device__ double predicted_disba_root(const md::PackedProfile &medium, double o
     if (!std::isfinite(fa)) return NAN;
     if (fa == 0.) return a;
     const double direction = (fa < 0.) == lower_sign ? 1. : -1.;
-    const double distances[] = {radius, .025};
-    for (const double distance : distances) {
+    const bool narrow = radius < .001;
+    const double distances[] = {radius, narrow ? 4.*radius : .025, .025};
+    for (int i=0; i<(narrow ? 3 : 2); ++i) {
+        const double distance = distances[i];
         const double b = a+direction*distance;
         if (!(b > floor && b < ceiling)) break;
         const double fb = probe(b);
         if (!std::isfinite(fb)) break;
         if (fb == 0. || ((fa < 0.) != (fb < 0.))) {
-            return refine_disba_bracket(medium, omega, a, b, fa, fb, NAN, NAN, cell);
+            return refine_disba_bracket(medium, omega, a, b, fa, fb, NAN, NAN, cell, work);
         }
         a = b;
         fa = fb;
@@ -127,7 +178,9 @@ __device__ double predicted_disba_root(const md::PackedProfile &medium, double o
 
 __device__ void solve_disba_row(md::PackedProfile medium, const double *periods, const unsigned char *requested,
                      const double *center, const double *width, int count, DisbaCell *out,
-                     unsigned char *first_window, unsigned char *later_window, const double *radii) {
+                     unsigned char *first_window, unsigned char *later_window, const double *radii,
+                     DisbaWork *diagnostics = nullptr, const double *certified = nullptr,
+                     const double *prior_curve = nullptr) {
     double maximum;
     const double floor = disba_scan::scan_floor(medium, maximum);
     if (!(floor > 0. && floor < maximum)) return;
@@ -152,6 +205,17 @@ __device__ void solve_disba_row(md::PackedProfile medium, const double *periods,
     int previous_index = -1;
     for (int j=0; j<count; ++j) {
         if (!requested[j]) continue;
+        auto &cell = out[j];
+        const bool first = !std::isfinite(previous);
+        const double supplied = certified ? certified[j] : NAN;
+        const bool continued = !first && std::isfinite(supplied) &&
+            std::abs((supplied - previous) - (prior_curve[j] - prior_curve[previous_index])) <= .008;
+        if (continued) {
+            cell.root = previous = supplied;
+            previous_index = j;
+            later_window[j] = window_accepted;
+            continue;
+        }
         const double omega = md::two_pi<double>()/periods[j];
         const double coefficient_omega = fmax(omega, 1e-4);
         if (prepared && std::isfinite(coefficient_omega)) {
@@ -170,8 +234,7 @@ __device__ void solve_disba_row(md::PackedProfile medium, const double *periods,
                 gammk[l] = 2.*z*z;
             }
         }
-        auto &cell = out[j];
-        const bool first = !std::isfinite(previous);
+        auto *work = diagnostics ? diagnostics+j : nullptr;
         if (later_window && center && !first && periods[j] <= 1.35*periods[previous_index]
             && std::isfinite(center[j]) && std::isfinite(center[previous_index])
             && std::isfinite(width[j]) && width[j] > 0. && std::isfinite(width[previous_index])
@@ -179,10 +242,11 @@ __device__ void solve_disba_row(md::PackedProfile medium, const double *periods,
             // Apply the network's predicted speed increment to the actual
             // preceding root. Earlier solved periods provide the correction.
             const double predicted = previous+center[j]-center[previous_index];
-            const double radius = radii ? fmin(.025, fmax(.001, radii[j]))
+            const double min_radius = j == previous_index+1 ? min_adjacent_radius : .001;
+            const double radius = radii ? fmin(.025, fmax(min_radius, radii[j]))
                 : fmin(.025, fmax(.0125, .8*width[j]));
             const double root = predicted_disba_root(medium, omega, floor, initial_sign, previous,
-                                                     predicted, radius, cell, later_window[j]);
+                                                     predicted, radius, cell, later_window[j], work);
             if (std::isfinite(root)) {
                 later_window[j] = window_accepted;
                 previous_index = j;
@@ -190,22 +254,32 @@ __device__ void solve_disba_row(md::PackedProfile medium, const double *periods,
                 continue;
             }
         }
+        const bool try_first_window = first && first_window && center && std::isfinite(center[j])
+            && std::isfinite(width[j]) && width[j] > 0.;
+        FirstProbeCache first_probes;
+        auto *cache = reuse_first_probes && try_first_window ? &first_probes : nullptr;
+        bool fallback = later_window && later_window[j] == window_failed;
         double a = first ? floor : previous - 1.5*disba_dc;
         if (!(a > 0.)) return;
-        double fa = md::evaluate(medium, omega, a);
-        ++cell.scan_calls;
+        double fa = scan_probe(medium, omega, a, cell, cache, work, false, fallback);
         if (!std::isfinite(fa)) return;
         if (first) {
             initial_sign = fa;
-            if (first_window && center && std::isfinite(center[j]) && std::isfinite(width[j]) && width[j] > 0.) {
+            if (std::isfinite(supplied)) {
+                cell.root = previous = supplied;
+                previous_index = j;
+                *first_window = window_accepted;
+                continue;
+            }
+            if (try_first_window) {
                 *first_window = window_failed;
                 const double half_width = prepared ? 1.5*width[j] : width[j];
                 double root = NAN;
                 if (radii && radii[j] > 0. && radii[j]+.002 < half_width) {
-                    root = first_window_root(medium, omega, floor, fa, maximum, center[j], radii[j], cell);
+                    root = first_window_root(medium, omega, floor, fa, maximum, center[j], radii[j], cell, cache, work);
                 }
                 if (!std::isfinite(root)) {
-                    root = first_window_root(medium, omega, floor, fa, maximum, center[j], half_width, cell);
+                    root = first_window_root(medium, omega, floor, fa, maximum, center[j], half_width, cell, cache, work);
                 }
                 if (std::isfinite(root)) {
                     *first_window = window_accepted;
@@ -213,6 +287,7 @@ __device__ void solve_disba_row(md::PackedProfile medium, const double *periods,
                     previous_index = j;
                     continue;
                 }
+                fallback = true;
             }
         }
         const bool use_hint = center && (!first || !first_window);
@@ -226,18 +301,18 @@ __device__ void solve_disba_row(md::PackedProfile medium, const double *periods,
             if (b == a || !std::isfinite(b)) return;
             if (b <= floor) {
                 a = floor;
-                fa = md::evaluate(medium, omega, a);
-                ++cell.scan_calls;
+                fa = scan_probe(medium, omega, a, cell, cache, work, false, fallback);
                 if (!std::isfinite(fa)) return;
                 step = disba_dc;
                 continue;
             }
-            const double fb = md::evaluate(medium, omega, b);
-            ++cell.scan_calls;
+            const double fb = scan_probe(medium, omega, b, cell, cache, work, false, fallback);
             if (!std::isfinite(fb)) return;
             if (fb == 0. || (fa < 0.) != (fb < 0.)) {
+                const int before = cell.refine_calls;
                 const double root = refine_disba_bracket(medium, omega, a, b, fa, fb,
-                    use_hint ? center[j] : NAN, use_hint ? width[j] : NAN, cell);
+                    use_hint ? center[j] : NAN, use_hint ? width[j] : NAN, cell, work);
+                if (work && fallback) work->fallback_calls += cell.refine_calls-before;
                 if (!std::isfinite(root) || root > maximum) return;
                 cell.root = root;
                 break;
@@ -253,6 +328,7 @@ __device__ void solve_disba_row(md::PackedProfile medium, const double *periods,
 
 
 static_assert(sizeof(DisbaCell) == 24);
+static_assert(sizeof(DisbaWork) == 3*sizeof(int));
 
 __global__ void guided_packed(const double *models, const double *periods,
                               const unsigned char *requested, const double *center,
@@ -289,3 +365,6 @@ extern "C" int run_guided_packed(const double *models, const double *periods,
         center, width, radii, out, first, later, batch, count);
     return cudaGetLastError();
 }
+
+#include "guided_local.cuh"
+#include "guided_resident.cuh"

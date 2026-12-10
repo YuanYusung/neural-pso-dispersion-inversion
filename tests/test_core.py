@@ -7,8 +7,8 @@ from unittest.mock import patch
 import numpy as np
 import torch
 
-from rayleigh_pso.forward import GuidedForward, solve_physical
-from rayleigh_pso.inversion import Observation, dispersion_order, invert, invert_route, wrms
+from rayleigh_pso.forward import GuidedForward, PackedGroupVelocity, solve_physical
+from rayleigh_pso.inversion import JointObservation, Observation, dispersion_order, invert, invert_route, joint_wrms, wrms
 from rayleigh_pso.models import full_layers
 from rayleigh_pso.native import build_native
 
@@ -18,6 +18,10 @@ class TestCore(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
         torch.set_float32_matmul_precision("highest")
+        # Exercise training on the small physics fixtures without thousands of solves.
+        budgets = patch.multiple("rayleigh_pso.forward", LOCAL_UPDATE_MODELS=32, MODELS_PER_FEEDBACK=1)
+        budgets.start()
+        cls.addClassCleanup(budgets.stop)
         build = TemporaryDirectory()
         cls.addClassCleanup(build.cleanup)
         cls.native = Path(build.name)
@@ -39,6 +43,13 @@ class TestCore(unittest.TestCase):
         return solve_physical(full_layers(theta), self.periods if periods is None else periods,
                               native_dir=self.native, workers=2)
 
+    def test_packed_model_layers_match_reference(self):
+        rng = np.random.default_rng(310)
+        theta = np.vstack((np.zeros(13), np.ones(13), rng.random((64, 13))))
+        kernel = self.solver()._kernel
+        for prior in ("continental", "dong"):
+            np.testing.assert_array_equal(kernel.elastic_models(theta, prior), full_layers(theta, prior))
+
     def test_analytic_halfspace(self):
         vp, vs = 6.2, 3.5
         ratio = (vs / vp)**2
@@ -50,6 +61,40 @@ class TestCore(unittest.TestCase):
         self.assertTrue(solved["valid"].all())
         np.testing.assert_allclose(solved["c"], vs * np.sqrt(root), atol=3e-6, rtol=2e-6)
         self.assertGreater(solved["n_eval"], 0)
+        periods = [8., 10., 20., 50.]
+        solver = self.solver(periods, group_periods=[10., 50.])
+        with patch("rayleigh_pso.forward.full_layers", return_value=layers):
+            joint = solver.solve(self.truths["monotone"][None, :])
+        self.assertTrue(joint["group_valid"].all())
+        np.testing.assert_allclose(joint["u"], vs * np.sqrt(root), atol=3e-6, rtol=2e-6)
+        np.testing.assert_array_equal(joint["c"], solved["c"])
+        supplied = solved["c"][:, [1, 3]].copy() + 2e-6
+        check = PackedGroupVelocity([10., 50.], native_dir=self.native, workers=2).solve(layers, supplied)
+        np.testing.assert_allclose(check["u"], vs * np.sqrt(root), atol=1e-9, rtol=0.)
+        np.testing.assert_array_equal(supplied, solved["c"][:, [1, 3]] + 2e-6)
+
+    def test_joint_observation_with_distinct_period_grids(self):
+        phase = self.observation("monotone")
+        periods = self.periods[1::3]
+        theta = self.truths["monotone"][None, :]
+        dt = .002
+        high = self.physical(theta, periods / (1. + dt))["c"][0]
+        low = self.physical(theta, periods / (1. - dt))["c"][0]
+        observed = 2.*dt / ((1.+dt)/high - (1.-dt)/low)
+        group = Observation(periods, observed, np.full_like(periods, .03))
+        obs = JointObservation(phase, group)
+        solver = self.solver(group_periods=group.periods)
+        solved = solver.solve(theta)
+        np.testing.assert_allclose(solved["u"][0], group.observed, atol=2e-4, rtol=0.)
+
+        result = invert(solver, obs, particles=8, iterations=3)
+        history = result.trajectory
+        np.testing.assert_array_equal(history["group_periods"], group.periods)
+        c, u = history["best_c"][-1:], history["best_u"][-1:]
+        scores = joint_wrms(c, np.isfinite(c), u, np.isfinite(u), obs)
+        for key, score in zip(("best_wrms", "best_phase_wrms", "best_group_wrms"), scores):
+            self.assertAlmostEqual(result.summary[key], score[0])
+        self.assertGreater(result.summary["group_evaluations"], 0)
 
     def test_guidance_matches_unhinted_physics(self):
         solver = self.solver()
@@ -105,6 +150,14 @@ class TestCore(unittest.TestCase):
         self.assertEqual(result["window_slots"], len(theta))
         self.assertEqual(solver.guide.radius.shape, (1,))
 
+    def test_returned_validity_is_independent_of_guide_history(self):
+        solver = self.solver([10.])
+        theta = self.truths["monotone"][None, :]
+        solved = solver.solve(theta)
+        self.assertTrue(solved["valid"].all())
+        solved["valid"].fill(False)
+        self.assertTrue(solver._batch.previous_valid.all())
+
     def test_global_replay_bootstraps_resumes_and_freezes(self):
         rng = np.random.default_rng(329)
         theta = self.truths["lvz"] + rng.normal(0., .015, size=(40, 13))
@@ -153,6 +206,35 @@ class TestCore(unittest.TestCase):
             resumed.finish()
             self.assertEqual(resumed.guide.fingerprint(), solver.guide.fingerprint())
             self.assertEqual(resumed.global_guide.fingerprint(), solver.global_guide.fingerprint())
+
+    @patch("rayleigh_pso.forward.GLOBAL_UPDATE_MODELS", 32)
+    def test_model_budget_carries_across_resets_and_checkpoints(self):
+        solver = self.solver([10.], replay="both")
+        theta = np.tile(self.truths["monotone"], (8, 1))
+        for _ in range(3):
+            self.assertTrue(solver.solve(theta)["valid"].all())
+        self.assertEqual(solver.finish()["optimizer_steps"], 0)
+        self.assertEqual(solver.finish()["pending_models"], 24)
+        self.assertEqual(solver.global_guide.steps, 96)
+        with TemporaryDirectory() as folder:
+            checkpoint = Path(folder) / "guide.pt"
+            solver.save_checkpoint(checkpoint)
+            resumed = self.solver([10.], checkpoint=checkpoint)
+            solver.reset_history()
+            for current in (solver, resumed):
+                self.assertTrue(current.solve(theta)["valid"].all())
+                self.assertEqual(current.finish()["optimizer_steps"], 4)
+                self.assertEqual(current.finish()["pending_models"], 0)
+                self.assertEqual(current.global_guide.steps, 96)
+            self.assertEqual(solver.guide.fingerprint(), resumed.guide.fingerprint())
+            for _ in range(3):
+                for current in (solver, resumed):
+                    current.reset_history()
+                    current.solve(theta)
+            solver.finish()
+            resumed.finish()
+            self.assertEqual(solver.global_guide.steps, 108)
+            self.assertEqual(solver.global_guide.fingerprint(), resumed.global_guide.fingerprint())
 
     def test_reproducible_pso_and_reload(self):
         obs = self.observation("lvz")
