@@ -9,7 +9,9 @@ import torch
 
 from rayleigh_pso.forward import GuidedForward, PackedGroupVelocity, PhysicalForward, solve_physical
 from rayleigh_pso.global_guide import GlobalBracketGuide
-from rayleigh_pso.inversion import JointObservation, Observation, dispersion_order, invert, invert_route, joint_wrms, wrms
+from rayleigh_pso.guide import LiveBracketGuide
+from rayleigh_pso.inversion import (JointObservation, Observation, dispersion_order, invert, invert_batch,
+                                    invert_route, joint_wrms, wrms)
 from rayleigh_pso.models import full_layers
 from rayleigh_pso.native import build_native
 
@@ -19,10 +21,6 @@ class TestCore(unittest.TestCase):
     def setUpClass(cls):
         torch.set_num_threads(1)
         torch.set_float32_matmul_precision("highest")
-        # Exercise training on the small physics fixtures without thousands of solves.
-        budgets = patch.multiple("rayleigh_pso.forward", LOCAL_UPDATE_MODELS=32, MODELS_PER_FEEDBACK=1)
-        budgets.start()
-        cls.addClassCleanup(budgets.stop)
         build = TemporaryDirectory()
         cls.addClassCleanup(build.cleanup)
         cls.native = Path(build.name)
@@ -37,8 +35,6 @@ class TestCore(unittest.TestCase):
         return Observation(self.periods, self.phase[case], np.full_like(self.periods, .03))
 
     def solver(self, periods=None, **options):
-        if "checkpoint" not in options:
-            options.setdefault("training_policy", "fixed")
         return GuidedForward(self.periods if periods is None else periods, native_dir=self.native,
                              workers=2, **options)
 
@@ -112,6 +108,36 @@ class TestCore(unittest.TestCase):
         u1 = PackedGroupVelocity(periods, native_dir=self.native, workers=2, prior=prior).solve(variable, c1)["u"]
         self.assertTrue(np.isfinite(u0).all() and np.isfinite(u1).all())
         np.testing.assert_allclose(u1, u0, atol=2e-8, rtol=0.)
+        exact = PackedGroupVelocity(periods, native_dir=self.native, workers=2, prior=prior,
+                                    polish=False, analytic=True).solve(variable, c1)
+        self.assertEqual(exact["group_evaluations"], len(periods))
+        np.testing.assert_allclose(exact["u"], u1, atol=5e-8, rtol=0.)
+
+    def test_fp64_group_derivatives_and_fallback(self):
+        periods = [8., 12., 20., 30., 50.]
+        models = full_layers(np.stack(list(self.truths.values())))
+        phase = solve_physical(models, periods, native_dir=self.native)["c"]
+        opts = dict(polish=False, workers=2, native_dir=self.native)
+        reference = PackedGroupVelocity(periods, analytic=False, **opts)
+        derivative = PackedGroupVelocity(periods, **opts)
+        check, direct = reference.solve(models, phase), derivative.solve(models, phase)
+        np.testing.assert_array_equal(direct["group_valid"], check["group_valid"])
+        np.testing.assert_allclose(direct["u"], check["u"], rtol=0., atol=1e-7)
+        self.assertLess(direct["group_evaluations"], check["group_evaluations"])
+        # Close to the half-space speed use the stencil directly. An off-root
+        # phase should spend one failed derivative attempt before falling back.
+        for c, extra in ((models[0, -1, 2]*.99, 0), (phase[0, 0]+.001, 1)):
+            values = np.full((1, len(periods)), np.nan)
+            values[0, 0] = c
+            first, second = reference.solve(models[:1], values), derivative.solve(models[:1], values)
+            self.assertEqual(second["group_evaluations"], first["group_evaluations"] + extra)
+            np.testing.assert_array_equal(first["u"], second["u"])
+        polished = PackedGroupVelocity(periods, native_dir=self.native).solve(models, phase + 1e-7)
+        np.testing.assert_allclose(polished["u"], check["u"], rtol=0., atol=1e-7)
+        with self.assertRaisesRegex(ValueError, "CPU with group periods"):
+            self.solver(cpu_group_analytic=True)
+        with self.assertRaisesRegex(ValueError, "joint CUDA"):
+            self.solver(cuda_preview=True)
 
     def test_joint_observation_with_distinct_period_grids(self):
         phase = self.observation("monotone")
@@ -125,6 +151,10 @@ class TestCore(unittest.TestCase):
         group = Observation(periods, observed, np.full_like(periods, .03))
         obs = JointObservation(phase, group)
         solver = GuidedForward.from_observation(obs, native_dir=self.native, workers=2)
+        self.assertEqual(solver.transfer_status()["cpu_group_method"], "analytic_fp64")
+        self.assertEqual(solver.transfer_status()["replay"], "both")
+        self.assertEqual(solver.guide.architecture, "64x2")
+        self.assertEqual(solver.finish()["policy"], "efficient")
         np.testing.assert_array_equal(solver.periods, np.union1d(phase.periods, group.periods))
         solved = solver.solve(theta)
         np.testing.assert_allclose(solved["u"][0], group.observed, atol=2e-4, rtol=0.)
@@ -137,30 +167,40 @@ class TestCore(unittest.TestCase):
         for key, score in zip(("best_wrms", "best_phase_wrms", "best_group_wrms"), scores):
             self.assertAlmostEqual(result.summary[key], score[0])
         self.assertGreater(result.summary["group_evaluations"], 0)
+        blocks = result.summary["wall_breakdown_s"]
+        self.assertTrue(all(t >= 0 for t in blocks.values()))
+        self.assertAlmostEqual(sum(blocks.values()), result.summary["wall_s"], places=10)
+        for key in ("phase_wall_s", "group_wall_s", "fitness_s", "move_s", "guide_s"):
+            self.assertGreater(blocks[key], 0)
+        check = self.solver(obs.periods, group_periods=obs.group_periods, cpu_group_analytic=False)
+        self.assertEqual(check.transfer_status()["cpu_group_method"], "stencil")
+        reference = check.solve(theta)
+        np.testing.assert_allclose(reference["u"], solved["u"], rtol=0., atol=1.e-7)
+        self.assertGreater(reference["group_evaluations"], solved["group_evaluations"])
 
     def test_guidance_matches_unhinted_physics(self):
         solver = self.solver()
         initial = solver.guide.fingerprint()
         rng = np.random.default_rng(685)
-        theta = self.truths["lvz"] + rng.normal(0., .006, size=(8, 13))
-        for i in range(8):
+        theta = self.truths["lvz"] + rng.normal(0., .006, size=(16, 13))
+        for i in range(9):
             theta += rng.normal(0., .004, size=theta.shape)
             solved = solver.solve(theta)
             reference = self.physical(theta)
             np.testing.assert_array_equal(solved["valid"], reference["valid"])
             np.testing.assert_allclose(solved["c"], reference["c"], atol=3e-6, rtol=2e-6)
-            if i < 4:
+            if i == 0:
                 self.assertEqual(solved["window_slots"], 0)
             else:
                 self.assertGreater(solved["window_slots"], 0)
-        self.assertEqual(solver.finish()["optimizer_steps"], 8)
+        self.assertEqual(solver.finish()["optimizer_steps"], 3)
         self.assertNotEqual(initial, solver.guide.fingerprint())
 
     def test_wrong_window_falls_back(self):
         solver = self.solver()
-        theta = np.tile(self.truths["monotone"], (8, 1))
-        for _ in range(4):
-            solver.solve(theta)
+        theta = np.tile(self.truths["monotone"], (64, 1))
+        solver.solve(theta)
+        solver.solve(theta + .001)
 
         def bad_window(x, base, scale):
             return torch.full_like(base, -5.), torch.full_like(scale, .00005), None
@@ -185,9 +225,9 @@ class TestCore(unittest.TestCase):
 
     def test_single_period_online(self):
         solver = self.solver([10.])
-        theta = np.tile(self.truths["monotone"], (10, 1))
-        for _ in range(5):
-            result = solver.solve(theta)
+        theta = np.tile(self.truths["monotone"], (32, 1))
+        for i in range(5):
+            result = solver.solve(theta + .001 * i)
         self.assertTrue(result["valid"].all())
         self.assertEqual(result["window_slots"], len(theta))
         self.assertEqual(solver.guide.radius.shape, (1,))
@@ -202,10 +242,10 @@ class TestCore(unittest.TestCase):
 
     def test_global_replay_bootstraps_resumes_and_freezes(self):
         rng = np.random.default_rng(329)
-        theta = self.truths["lvz"] + rng.normal(0., .015, size=(40, 13))
+        theta = self.truths["lvz"] + rng.normal(0., .015, size=(256, 13))
         solver = self.solver(replay="both")
         self.assertEqual(solver.solve(theta)["global_window_slots"], 0)
-        for i in range(1, 5):
+        for i in range(1, 8):
             solver.solve(theta + i * .001)
         self.assertGreater(solver.transfer_status()["local_samples"], 0)
         with TemporaryDirectory() as folder:
@@ -214,7 +254,7 @@ class TestCore(unittest.TestCase):
             solver.save_checkpoint(checkpoint)
             self.assertTrue(solver.transfer_status()["global_ready"])
             self.assertEqual(solver.transfer_status()["global_samples"]
-                             + solver.transfer_status()["calibration_samples"], len(theta))
+                             + solver.transfer_status()["calibration_samples"], 64)
 
             frozen = self.solver(checkpoint=checkpoint, frozen=True)
             before = frozen.transfer_status()
@@ -249,15 +289,15 @@ class TestCore(unittest.TestCase):
             self.assertEqual(resumed.guide.fingerprint(), solver.guide.fingerprint())
             self.assertEqual(resumed.global_guide.fingerprint(), solver.global_guide.fingerprint())
 
-    @patch("rayleigh_pso.forward.GLOBAL_UPDATE_MODELS", 32)
+    @patch("rayleigh_pso.forward.GLOBAL_UPDATE_MODELS", 2048)
     def test_model_budget_carries_across_resets_and_checkpoints(self):
         solver = self.solver([10.], replay="both")
-        theta = np.tile(self.truths["monotone"], (8, 1))
-        for _ in range(3):
-            self.assertTrue(solver.solve(theta)["valid"].all())
+        theta = np.tile(self.truths["monotone"], (32, 1))
+        for i in range(3):
+            self.assertTrue(solver.solve(theta + i*.001)["valid"].all())
         self.assertEqual(solver.finish()["optimizer_steps"], 0)
-        self.assertEqual(solver.finish()["pending_models"], 24)
-        self.assertEqual(solver.global_guide.steps, 96)
+        self.assertEqual(solver.finish()["pending_models"], 96)
+        self.assertEqual(solver.global_guide.steps, 0)
         with TemporaryDirectory() as folder:
             checkpoint = Path(folder) / "guide.pt"
             solver.save_checkpoint(checkpoint)
@@ -265,17 +305,16 @@ class TestCore(unittest.TestCase):
             solver.reset_history()
             for current in (solver, resumed):
                 self.assertTrue(current.solve(theta)["valid"].all())
-                self.assertEqual(current.finish()["optimizer_steps"], 4)
+                self.assertEqual(current.finish()["optimizer_steps"], 3)
                 self.assertEqual(current.finish()["pending_models"], 0)
-                self.assertEqual(current.global_guide.steps, 96)
+                self.assertEqual(current.global_guide.steps, 0)
             self.assertEqual(solver.guide.fingerprint(), resumed.guide.fingerprint())
-            for _ in range(3):
-                for current in (solver, resumed):
+            for current in (solver, resumed):
+                for steps in (0, 8, 8, 12):
                     current.reset_history()
-                    current.solve(theta)
-            solver.finish()
-            resumed.finish()
-            self.assertEqual(solver.global_guide.steps, 108)
+                    current.solve(np.tile(theta, (32, 1)))
+                    current.finish()
+                    self.assertEqual(current.global_guide.steps, steps)
             self.assertEqual(solver.global_guide.fingerprint(), resumed.global_guide.fingerprint())
 
     def test_reproducible_pso_and_reload(self):
@@ -300,24 +339,46 @@ class TestCore(unittest.TestCase):
             resumed = self.solver(checkpoint=checkpoint)
             self.assertEqual(resumed.guide.fingerprint(), first.summary["weights_after"])
             self.assertTrue(resumed.guide.optimizer.state)
-            newer = invert(resumed, obs, **kwargs)
+            newer = invert(resumed, obs, **dict(kwargs, iterations=48))
             self.assertEqual(newer.summary["weights_before"], first.summary["weights_after"])
-            self.assertEqual(newer.summary["optimizer_steps_total"], 2 * first.summary["optimizer_steps_total"])
+            self.assertGreater(newer.summary["optimizer_steps_total"], first.summary["optimizer_steps_total"])
             self.assertNotEqual(newer.summary["weights_after"], first.summary["weights_after"])
             with self.assertRaisesRegex(ValueError, "checkpoint periods"):
                 self.solver([10.], checkpoint=checkpoint)
             with self.assertRaises(FileExistsError):
                 invert(resumed, obs, output=output, **kwargs)
 
-    def test_adaptive_budget_and_checkpoint(self):
+    def test_joint_batch_preserves_independent_particle_controls_and_scores(self):
+        phase = self.observation("lvz")
+        periods = phase.periods[::3]
+        phase_ref = self.physical(self.truths["lvz"][None, :], periods)
+        group = PackedGroupVelocity(periods, native_dir=self.native, workers=2).solve(
+            full_layers(self.truths["lvz"][None, :]), phase_ref["c"])
+        obs = JointObservation(phase, Observation(periods, group["u"][0], np.full_like(periods, .03)))
+        args = dict(particles=10, iterations=5, capture_final=True)
+        options = dict(group_periods=periods, frozen=True)
+        seeds = (2069, 2068, 2070)
+        batched = invert_batch(self.solver(**options), obs, seeds, **args)
+        self.assertEqual(batched.summary["seeds"], list(seeds))
+        self.assertEqual(batched.summary["models"], 150)
+        for index, seed in enumerate(seeds):
+            serial = invert(self.solver(**options), obs, seed=seed, **args)
+            self.assertEqual(batched.summary["controls_sha256"][index], serial.summary["controls_sha256"])
+            self.assertEqual(batched.summary["best_wrms"][index], serial.summary["best_wrms"])
+            for key in ("best_theta", "best_c", "best_u", "best_cost", "valid_models"):
+                np.testing.assert_array_equal(batched.trajectory[key][:, index], serial.trajectory[key])
+            for key in ("final_theta", "final_wrms", "final_group_valid"):
+                np.testing.assert_array_equal(batched.trajectory[key][index], serial.trajectory[key])
+
+    def test_default_budget_and_checkpoint(self):
         rng = np.random.default_rng(691)
         theta = rng.uniform(.25, .75, (64, 13))
-        solver = self.solver([10.], training_policy="adaptive", replay="both")
+        solver = self.solver([10.])
         solver.reset_history(iterations=8)
         solver.solve(theta)
         solver.solve(theta + .001)
         short = solver.finish()
-        self.assertEqual(solver.guide.architecture, "96x3")
+        self.assertEqual(solver.guide.architecture, "64x2")
         self.assertEqual(short["updates"], 1)
         self.assertLessEqual(short["fit_models"], short["local_row_limit"])
         self.assertEqual(short["global_optimizer_steps"], 0)
@@ -326,7 +387,7 @@ class TestCore(unittest.TestCase):
         np.testing.assert_array_equal(guided["valid"], reference["valid"])
         np.testing.assert_allclose(guided["c"], reference["c"], atol=3e-6, rtol=2e-6)
         with TemporaryDirectory() as folder:
-            checkpoint = Path(folder) / "adaptive.pt"
+            checkpoint = Path(folder) / "guide.pt"
             solver.save_checkpoint(checkpoint)
             resumed = self.solver([10.], checkpoint=checkpoint)
             for current in (solver, resumed):
@@ -334,14 +395,68 @@ class TestCore(unittest.TestCase):
                 for shift in range(7):
                     current.solve(np.tile(theta, (16, 1)) + shift * .001)
             self.assertEqual(resumed.finish(), solver.finish())
-            self.assertEqual(resumed.finish()["policy"], "adaptive")
+            self.assertEqual(resumed.finish()["policy"], "efficient")
             self.assertGreater(resumed.finish()["update_every_models"], short["update_every_models"])
             self.assertGreater(resumed.finish()["updates"], 0)
             self.assertEqual(resumed.guide.fingerprint(), solver.guide.fingerprint())
             self.assertEqual(resumed.global_guide.fingerprint(), solver.global_guide.fingerprint())
 
-    def test_adaptive_window_pressure_and_oversized_batch(self):
-        solver = self.solver([10.], training_policy="adaptive")
+    def test_motion_head_requires_held_out_improvement(self):
+        periods = np.array([10., 15., 20.])
+        guide = LiveBracketGuide.cold(17, torch.device("cpu"), motion_scaled=True)
+        rng = np.random.default_rng(777)
+        x = torch.from_numpy(rng.standard_normal((80, 1, guide.input_size)).astype("f")).expand(-1, 3, -1)
+        inputs, _ = guide.condition_on_motion(x)
+        label = inputs[:, :, 0] * torch.tensor([2., 1., .5])
+        valid = torch.ones_like(label, dtype=torch.bool)
+        valid[1::4, 1] = False
+        guide.fit_motion_head(inputs, label, valid, 64)
+        self.assertIsNotNone(guide.motion_head)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "motion.pt"
+            guide.save(path, periods)
+            loaded = LiveBracketGuide.load(path, periods, torch.device("cpu"))
+            torch.testing.assert_close(guide.motion_head, loaded.motion_head)
+            self.assertEqual(guide.fingerprint(), loaded.fingerprint())
+            state = guide.read_checkpoint(path)
+            state["motion_head"][0, 0] = torch.nan
+            with self.assertRaisesRegex(ValueError, "motion head"):
+                LiveBracketGuide.from_checkpoint(state, periods, torch.device("cpu"))
+        label[64:] *= -1.
+        guide.fit_motion_head(inputs, label, valid, 64)
+        self.assertIsNone(guide.motion_head)
+
+    def test_efficient_policy_physical_curves_and_restart(self):
+        periods = np.array([8., 10., 12., 16., 20.])
+        x = np.random.default_rng(12).uniform(.3, .7, (64, 13))
+        solver = self.solver(periods, training_policy="efficient", replay="both", group_periods=periods[1::2],
+                             cpu_group_analytic=True)
+        solver.reset_history(iterations=100)
+        for step in range(4):
+            models = x + .001 * step
+            solve = solver.solve(models)
+            reference = self.physical(models, periods)
+            np.testing.assert_array_equal(solve["valid"], reference["valid"])
+            np.testing.assert_allclose(solve["c"], reference["c"], atol=1e-9, rtol=0.)
+            self.assertEqual(solve["n_eval"], solve["scan_evaluations"] + solve["refine_evaluations"]
+                             + solve["group_evaluations"])
+        self.assertEqual(solver.guide.architecture, "64x2")
+        self.assertEqual(solver.finish()["optimizer_steps"], 3)
+        self.assertLess(solver.finish()["current_row_limit"], 64)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "efficient.pt"
+            solver.save_checkpoint(path)
+            restored = self.solver(periods, checkpoint=path, group_periods=periods[1::2], cpu_group_analytic=True)
+            self.assertEqual(restored.finish()["policy"], "efficient")
+            for current in (solver, restored):
+                current.reset_history(iterations=100)
+            for step in range(3):
+                a, b = (current.solve(x + .001 * step) for current in (solver, restored))
+                for key in ("c", "valid", "u", "group_valid", "n_eval"):
+                    np.testing.assert_array_equal(a[key], b[key])
+
+    def test_window_pressure_and_oversized_batch(self):
+        solver = self.solver([10.])
         training = solver._training
         theta = np.random.default_rng(81).uniform(.1, .8, (64, 13))
         solver.solve(theta)
@@ -349,19 +464,33 @@ class TestCore(unittest.TestCase):
         self.assertTrue(solver.guide.ready)
         training.configure(1024, 100)
         self.assertLess(training.interval, training.warm_interval)
-        self.assertLessEqual(training.sample_count(2 * training.warm_interval), 128)
+        self.assertLessEqual(training.sample_count(2 * training.warm_interval), 80)
         # No additional physical calls are needed to test the budget transition.
         with patch.object(training, "fit_local") as fit:
             training.pending = [object()]
             for fallback, refresh in ((0, False), (5, False), (7, True), (5, True), (4, False)):
                 training.observe(2 * training.interval, None, None, 1,
                                  {"window_slots": 100, "fallback_slots": fallback})
-                fit.assert_called_with(1, 1)
+                fit.assert_called_with(1)
                 self.assertEqual(training.interval, training.refresh_interval if refresh else training.warm_interval)
-                self.assertEqual(training.sample_limit, 128 if refresh else 96)
+                self.assertEqual(training.sample_limit, 80 if refresh else 48)
 
-    def test_legacy_checkpoint_expands_with_adam_history(self):
-        theta = np.random.default_rng(418).uniform(.2, .8, (16, 13))
+    def test_retired_schedules_are_not_selectable(self):
+        for policy in ("fixed", "adaptive"):
+            with self.assertRaisesRegex(ValueError, "efficient"):
+                self.solver(training_policy=policy)
+        with self.assertRaisesRegex(ValueError, "64x2"):
+            self.solver(guide_architecture="96x3")
+
+    def test_explicit_replay_off_survives_checkpoint(self):
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "off.pt"
+            self.solver(replay="off").save_checkpoint(path)
+            self.assertEqual(self.solver(checkpoint=path).replay_mode, "off")
+            self.assertEqual(self.solver(checkpoint=path, replay="both").replay_mode, "both")
+
+    def test_legacy_checkpoint_keeps_adam_history_and_uses_current_policy(self):
+        theta = np.random.default_rng(418).uniform(.2, .8, (64, 13))
         old = self.solver([10.], replay="both")
         old.solve(theta)
         old.solve(theta + .001)
@@ -371,12 +500,18 @@ class TestCore(unittest.TestCase):
             old.save_checkpoint(path)
             state = torch.load(path, map_location="cpu", weights_only=True)
             del state["architecture"]
-            del state["model_budget"]["policy"]
-            torch.save(state, path)
-            merged = self.solver([10.], checkpoint=path)
+            for policy in ("adaptive", "fixed", None):
+                if policy is None:
+                    del state["model_budget"]["policy"]
+                else:
+                    state["model_budget"]["policy"] = policy
+                torch.save(state, path)
+                merged = self.solver([10.], checkpoint=path)
+                self.assertEqual(merged.finish()["policy"], "efficient")
+                self.assertEqual(merged.guide.fingerprint(), old.guide.fingerprint())
             frozen = self.solver([10.], checkpoint=path, frozen=True)
             self.assertEqual(frozen.guide.fingerprint(), old.guide.fingerprint())
-            self.assertEqual(merged.guide.architecture, "96x3")
+            self.assertEqual(merged.guide.architecture, "64x2")
             self.assertEqual(merged.guide.steps, old.guide.steps)
             self.assertEqual(merged.finish()["pending_models"], old.finish()["pending_models"])
             x = torch.from_numpy(np.random.default_rng(391).normal(size=(16, 1, 36)).astype(np.float32))
@@ -384,11 +519,7 @@ class TestCore(unittest.TestCase):
                 torch.testing.assert_close(merged.guide(x), old.guide(x), atol=2e-6, rtol=2e-6)
             for source, target in zip(old.guide.weights, merged.guide.weights):
                 legacy = old.guide.optimizer.state[source]
-                expanded = merged.guide.optimizer.state[target]
-                region = tuple(slice(n) for n in source.shape)
-                torch.testing.assert_close(legacy["step"], expanded["step"])
-                torch.testing.assert_close(legacy["exp_avg"], expanded["exp_avg"][region])
-                torch.testing.assert_close(legacy["exp_avg_sq"], expanded["exp_avg_sq"][region])
+                torch.testing.assert_close(legacy, merged.guide.optimizer.state[target])
 
     def test_global_residual_calibration_and_reload(self):
         device = torch.device("cpu")
@@ -403,6 +534,9 @@ class TestCore(unittest.TestCase):
             guide.observe(theta, roots, torch.ones_like(roots, dtype=torch.bool))
             guide.calibrate()
             self.assertIsNotNone(guide.residual_weights)
+            saved_radius = guide.radius.clone()
+            guide.hints(theta[:1])[2][:, 0].zero_()
+            torch.testing.assert_close(guide.radius, saved_radius, rtol=0., atol=0.)
             calibrated = guide(theta)[0]
             self.assertLess((calibrated - roots).abs().mean(), (baseline - roots).abs().mean() / 2)
             resumed = GlobalBracketGuide([10., 20.], 9, device, refine=True)
@@ -422,8 +556,7 @@ class TestCore(unittest.TestCase):
         sites = list(zip(("monotone", "soft", "lvz"), (first, second, third)))
         with TemporaryDirectory() as folder:
             output = Path(folder) / "similarity"
-            selection = invert_route(sites, output, native_dir=self.native, workers=2, particles=16, iterations=5,
-                                     training_policy="fixed")
+            selection = invert_route(sites, output, native_dir=self.native, workers=2, particles=128, iterations=12)
             self.assertEqual(selection["visit_order"], ["monotone", "lvz", "soft"])
             self.assertEqual(selection["completed"], selection["visit_order"])
             self.assertEqual(selection["seeds"], {"monotone": 2025, "soft": 2026, "lvz": 2027})
@@ -441,7 +574,7 @@ class TestCore(unittest.TestCase):
 
             input_order = Path(folder) / "input"
             alternate = invert_route(sites, input_order, order="input", native_dir=self.native,
-                                     workers=2, particles=16, iterations=5)
+                                     workers=2, particles=128, iterations=12)
             self.assertEqual(alternate["visit_order"], alternate["input_order"])
             self.assertEqual(alternate["seeds"], selection["seeds"])
             for site, expected in controls_by_site.items():

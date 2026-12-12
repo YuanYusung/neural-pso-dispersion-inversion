@@ -22,6 +22,7 @@ DEFAULT_ITERATIONS = 100
 PSO_COEFFICIENTS = (.5, .5, .5)
 EVALUATION_DIAGNOSTICS = ("scan_evaluations", "refine_evaluations", "window_evaluations",
                           "fallback_evaluations", "reused_evaluations")
+FORWARD_TIMES = ("phase_wall_s", "group_wall_s", "guide_s", "feedback_s")
 
 
 def _array_digest(arrays):
@@ -83,15 +84,16 @@ class JointObservation:
         return sha256((self.phase.fingerprint() + self.group.fingerprint()).encode("ascii")).hexdigest()
 
 
-def controls(seed, particles, iterations, prior):
+def controls(seed, particles, iterations, prior, *, bounds=None):
     rng = np.random.default_rng(seed)
-    dimensions = len(BOUNDS[prior])
+    box = BOUNDS[prior] if bounds is None else bounds
+    dimensions = len(box)
     if prior == shen.PRIOR:
-        x = shen.initial_positions(rng, particles)
+        x = shen.initial_positions(rng, particles, box)
     else:
         x = rng.uniform(size=(particles, dimensions))
     # Initialize velocities in physical units and map them into the unit prior.
-    velocity = rng.uniform(size=x.shape) / np.diff(BOUNDS[prior], axis=1).ravel()
+    velocity = rng.uniform(size=x.shape) / (box[:, 1] - box[:, 0])
     uniforms = rng.uniform(size=(iterations - 1, 2, particles, dimensions))
     return x, velocity, uniforms, _array_digest((x, velocity, uniforms))
 
@@ -172,14 +174,46 @@ def retain_audit_models(audit, theta, forward, generation):
 def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAULT_ITERATIONS,
            seed=DEFAULT_SEED, output=None, capture_final=False):
     """Invert one observation with fresh particles and the solver's current guide."""
-    joint = isinstance(observation, JointObservation)
     if getattr(solver, "cuda_resident", False):
-        if joint:
-            raise ValueError("joint phase and group inversion requires a CPU solver")
+        if isinstance(observation, JointObservation):
+            raise ValueError("joint phase and group inversion requires the hybrid solver")
         from .device_pso import invert_resident
         return invert_resident(solver, observation, particles=particles, iterations=iterations, seed=seed,
                                output=output, capture_final=capture_final)
     validate_run(particles, iterations, seed)
+    return _invert_batch(solver, observation, (seed,), particles, iterations, output, capture_final, single=True)
+
+
+def invert_batch(solver, observation, seeds, *, particles=DEFAULT_PARTICLES, iterations=DEFAULT_ITERATIONS,
+                 output=None, capture_final=False):
+    """Solve independent swarms concurrently, with one guide and one forward batch per generation.
+
+    The seeds define the order of the swarm axis in the trajectory and summary.
+    Particle controls and best models are independent. Guide updates use feedback
+    from the combined batch and may differ from a sequence of calls to invert().
+    """
+    seeds = tuple(seeds)
+    if not seeds:
+        raise ValueError("at least one swarm is required")
+    for seed in seeds:
+        validate_run(particles, iterations, seed)
+    if getattr(solver, "cuda_resident", False):
+        if isinstance(observation, JointObservation):
+            raise ValueError("joint phase and group inversion requires the hybrid solver")
+        from .device_pso import invert_resident_group
+        if output is not None:
+            output = Path(output)
+            output.mkdir(parents=True, exist_ok=False)
+        result = invert_resident_group(solver, observation, seeds, particles=particles, iterations=iterations,
+                                       capture_final=capture_final)
+        if output is not None:
+            result._write(output, solver)
+        return result
+    return _invert_batch(solver, observation, seeds, particles, iterations, output, capture_final, single=False)
+
+
+def _invert_batch(solver, observation, seeds, particles, iterations, output, capture_final, *, single):
+    joint = isinstance(observation, JointObservation)
     phase = observation.phase if joint else observation
     columns = measurement_columns(solver.periods, phase)
     if joint:
@@ -196,10 +230,27 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
         solver.reset_history()
     weights_before = solver.guide.fingerprint()
     started = perf_counter()
-    x, velocity, uniforms, control_sha256 = controls(seed, particles, iterations, solver.prior)
+    box = getattr(solver, "bounds", BOUNDS[solver.prior])
+    swarms, dimensions = len(seeds), len(box)
+    shape = (swarms, particles, dimensions)
+    x, velocity = np.empty(shape), np.empty(shape)
+    uniforms = np.empty((iterations - 1, 2, *shape))
+    digests = []
+    for index, seed in enumerate(seeds):
+        initial, speed, random, digest = controls(seed, particles, iterations, solver.prior, bounds=box)
+        x[index], velocity[index], uniforms[:, :, index] = initial, speed, random
+        digests.append(digest)
+    x, velocity = x.reshape(-1, dimensions), velocity.reshape(-1, dimensions)
+    offsets = np.arange(swarms) * particles
     personal = x.copy()
-    personal_cost = np.full(particles, np.inf)
-    global_cost = np.inf
+    personal_cost = np.full(len(x), np.inf)
+    global_cost = np.full(swarms, np.inf)
+    best_x = np.empty((swarms, dimensions))
+    best_solver_c = np.empty((swarms, len(solver.periods)))
+    best_solver_valid = np.empty(best_solver_c.shape, dtype=bool)
+    if joint:
+        best_u = np.empty((swarms, len(observation.group.periods)))
+        best_phase_wrms, best_group_wrms = np.empty(swarms), np.empty(swarms)
     audit = {}
     trace = {key: [] for key in ("best_cost", "best_theta", "best_c", "elapsed_s", "valid_models",
                                 "local_evaluations", "fallback_slots", "window_slots", "global_window_slots", "layer_s",
@@ -208,8 +259,11 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
     if joint:
         trace.update({key: [] for key in ("best_u", "best_phase_wrms", "best_group_wrms", *group_metrics)})
     inertia, cognitive, social = PSO_COEFFICIENTS
+    setup_s = perf_counter() - started
+    fitness_s = move_s = 0.
     for generation in range(iterations):
         forward = solver.solve(x)
+        begin = perf_counter()
         c, valid = forward["c"][:, columns], forward["valid"][:, columns]
         if joint:
             u, group_valid = forward["u"][:, group_columns], forward["group_valid"][:, group_columns]
@@ -220,28 +274,35 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
         better = cost < personal_cost
         personal[better] = x[better]
         personal_cost[better] = cost[better]
-        winner = int(np.argmin(cost))
-        if cost[winner] < global_cost:
-            global_cost, best_x, best_c = cost[winner], x[winner].copy(), c[winner].copy()
-            best_solver_c = forward["c"][winner].copy()
-            best_solver_valid = forward["valid"][winner].copy()
-            if joint:
-                best_u = u[winner].copy()
-                best_phase_wrms, best_group_wrms = phase_cost[winner], group_cost[winner]
-        if not np.isfinite(global_cost):
-            raise RuntimeError("the first swarm has no particle with all observation periods resolved")
+        winners = offsets + cost.reshape(swarms, particles).argmin(axis=1)
+        improved = cost[winners] < global_cost
+        rows = winners[improved]
+        global_cost[improved] = cost[rows]
+        best_x[improved] = x[rows]
+        best_solver_c[improved] = forward["c"][rows]
+        best_solver_valid[improved] = forward["valid"][rows]
+        if joint:
+            best_u[improved] = u[rows]
+            best_phase_wrms[improved], best_group_wrms[improved] = phase_cost[rows], group_cost[rows]
+        if generation == 0 and not np.isfinite(global_cost).all():
+            failed = [str(s) for s, good in zip(seeds, np.isfinite(global_cost)) if not good]
+            raise RuntimeError(f"no initial particle resolves all observation periods for seed(s) {', '.join(failed)}")
+        fitness_s += perf_counter() - begin
+        for key in FORWARD_TIMES:
+            if key in forward:
+                trace.setdefault(key, []).append(forward[key])
         for key, value in (
-            ("best_cost", global_cost), ("best_theta", best_x), ("best_c", best_c),
-            ("valid_models", int(finite.sum())), ("local_evaluations", forward["n_eval"]),
+            ("best_cost", global_cost.copy()), ("best_theta", best_x.copy()), ("best_c", best_solver_c[:, columns].copy()),
+            ("valid_models", finite.reshape(swarms, particles).sum(axis=1)), ("local_evaluations", forward["n_eval"]),
         ):
             trace[key].append(value)
         for key in ("fallback_slots", "window_slots", "global_window_slots", "layer_s", "forward_s", "kernel_s",
                     "training_s"):
             trace[key].append(forward[key])
         if joint:
-            trace["best_u"].append(best_u)
-            trace["best_phase_wrms"].append(best_phase_wrms)
-            trace["best_group_wrms"].append(best_group_wrms)
+            trace["best_u"].append(best_u.copy())
+            trace["best_phase_wrms"].append(best_phase_wrms.copy())
+            trace["best_group_wrms"].append(best_group_wrms.copy())
             for key in group_metrics:
                 trace[key].append(forward[key])
         if "scan_evaluations" in forward:
@@ -250,27 +311,30 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
             if output is not None:
                 retain_audit_models(audit, x, forward, generation + 1)
         if generation + 1 < iterations:
-            r1, r2 = uniforms[generation]
-            velocity = inertia * velocity + cognitive * r1 * (personal - x) + social * r2 * (best_x - x)
+            begin = perf_counter()
+            r1, r2 = uniforms[generation].reshape(2, -1, dimensions)
+            toward_best = (best_x[:, None] - x.reshape(shape)).reshape(-1, dimensions)
+            velocity = inertia * velocity + cognitive * r1 * (personal - x) + social * r2 * toward_best
             if solver.prior == shen.PRIOR:
-                proposed = shen.feasible_step(x, x + velocity)
+                proposed = shen.feasible_step(x, x + velocity, box)
                 velocity = proposed - x
                 x = proposed
             else:
                 x = x + velocity
                 outside = (x < 0.) | (x > 1.)
                 np.remainder(x, 1., out=x, where=outside)
+            move_s += perf_counter() - begin
         trace["elapsed_s"].append(perf_counter() - started)
 
     begin = perf_counter()
     training = solver.finish()
-    trace["training_s"][-1] += perf_counter() - begin
+    if isinstance(solver, GuidedForward):
+        trace["training_s"][-1] += perf_counter() - begin
     trace["elapsed_s"][-1] = perf_counter() - started
     summary = dict(
-        seed=seed, particles=particles, iterations=iterations, models=particles * iterations, prior=solver.prior,
+        particles=particles, iterations=iterations, models=swarms * particles * iterations, prior=solver.prior,
         backend=solver.backend, threads=solver.threads, kernel_sha256=solver.kernel_sha256,
-        controls_sha256=control_sha256, observation_sha256=observation.fingerprint(),
-        best_wrms=float(global_cost), wall_s=trace["elapsed_s"][-1], weights_before=weights_before,
+        observation_sha256=observation.fingerprint(), wall_s=trace["elapsed_s"][-1], weights_before=weights_before,
         weights_after=solver.guide.fingerprint(), optimizer_steps_total=solver.guide.steps, training=training,
         equation_evaluations=sum(trace["local_evaluations"]), fallback_slots=sum(trace["fallback_slots"]),
         window_slots=sum(trace["window_slots"]), global_window_slots=sum(trace["global_window_slots"]),
@@ -279,18 +343,42 @@ def invert(solver, observation, *, particles=DEFAULT_PARTICLES, iterations=DEFAU
     )
     if "scan_evaluations" in trace:
         summary.update({key: sum(trace[key]) for key in EVALUATION_DIAGNOSTICS})
+    if "phase_wall_s" in trace:
+        # Charge asynchronous work to its submission and exposed wait only.
+        # Device events can overlap feedback/training and are reported separately.
+        parts = dict(setup_s=setup_s, layer_s=summary["layer_s"], fitness_s=fitness_s,
+                     move_s=move_s, training_s=summary["training_s"])
+        parts.update({key: sum(trace.get(key, ())) for key in FORWARD_TIMES})
+        parts["other_s"] = summary["wall_s"] - sum(parts.values())
+        summary["wall_breakdown_s"] = parts
+    swarm_traces = ["best_cost", "best_theta", "best_c", "valid_models"]
     trajectory = dict({key: np.asarray(value) for key, value in trace.items()}, periods=phase.periods,
                       observed=phase.observed, sigma=phase.sigma, solver_periods=solver.periods,
                       best_solver_c=best_solver_c, best_solver_valid=best_solver_valid)
     if joint:
         group = observation.group
-        summary.update({key: sum(trace[key]) for key in group_metrics}, best_phase_wrms=float(best_phase_wrms),
-                       best_group_wrms=float(best_group_wrms))
+        summary.update({key: sum(trace[key]) for key in group_metrics})
+        swarm_traces += ["best_u", "best_phase_wrms", "best_group_wrms"]
         trajectory.update(group_periods=group.periods, group_observed=group.observed, group_sigma=group.sigma)
+    final = {}
     if capture_final:
-        trajectory.update(final_theta=x.copy(), final_c=c.copy(), final_valid=valid.copy(), final_wrms=cost.copy())
+        final.update(final_theta=x, final_c=c, final_valid=valid, final_wrms=cost)
         if joint:
-            trajectory.update(final_u=u.copy(), final_group_valid=group_valid.copy())
+            final.update(final_u=u, final_group_valid=group_valid)
+        trajectory.update({key: value.reshape(swarms, particles, *value.shape[1:]).copy()
+                           for key, value in final.items()})
+    if single:
+        for key in swarm_traces:
+            trajectory[key] = trajectory[key][:, 0]
+        for key in ("best_solver_c", "best_solver_valid", *final):
+            trajectory[key] = trajectory[key][0]
+        summary.update(seed=seeds[0], controls_sha256=digests[0], best_wrms=float(global_cost[0]))
+        if joint:
+            summary.update(best_phase_wrms=float(best_phase_wrms[0]), best_group_wrms=float(best_group_wrms[0]))
+    else:
+        summary.update(seeds=list(seeds), controls_sha256=digests, best_wrms=global_cost.tolist())
+        if joint:
+            summary.update(best_phase_wrms=best_phase_wrms.tolist(), best_group_wrms=best_group_wrms.tolist())
     if audit:
         trajectory["audit_kind"] = np.asarray(list(audit))
         for key in ("theta", "c", "valid", "score", "generation", "particle"):

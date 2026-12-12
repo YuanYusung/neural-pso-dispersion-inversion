@@ -66,7 +66,9 @@ template<class T> MD_HD T shape_small(){if constexpr(sizeof(T)==8)return T(1e-30
 #if defined(__CUDACC__)
 #define MD_FMA(a, b, c) fma((a), (b), (c))
 #elif defined(__FMA__) || defined(__ARM_FEATURE_FMA) || defined(__aarch64__)
-#define MD_FMA(a, b, c) std::fma((a), (b), (c))
+// Allow the group derivative type to supply its product rule via ADL.
+using std::fma;
+#define MD_FMA(a, b, c) fma((a), (b), (c))
 #else
 #define MD_FMA(a, b, c) ((a) * (b) + (c))
 #endif
@@ -241,10 +243,10 @@ MD_HD void dunkin_contract(T wvno2,T A,T B,T C,T D,T E,T F,T G,T H,T I,T J,T K,T
   ee[4] = MD_FMA(L, e0, MD_FMA(C, e1, MD_FMA(D, e3, MD_FMA(A, e4, I * e2t))));
 }
 
-template <typename T>
+template <typename T, bool stable_difference = false>
 MD_HD void dunkin_apply_fast(T wvno2, T gam, T gammk, T rhol,
                              const VarOut<T> &v, T irho, T irho2,
-                             const T e[5], T ee[5]) {
+                             const T e[5], T ee[5], T difference = T(0)) {
   const T a0 = v.a0;
   const T cpcq = v.cpcq, cpy = v.cpy, cpz = v.cpz;
   const T cqw = v.cqw, cqx = v.cqx;
@@ -256,13 +258,15 @@ MD_HD void dunkin_apply_fast(T wvno2, T gam, T gammk, T rhol,
   const T gmgm1 = gam * gamm1;
   const T gm1sq = gamm1 * gamm1;
   const T rho2 = rhol * rhol;
-  const T a0pq = a0 - cpcq;
+  const T a0pq = stable_difference ? difference : a0 - cpcq;
   const T wvno4 = wvno2 * wvno2;
 
   // Distinct entries of the compound matrix, in the row/column layout used by
   // dunkin_dnka:
   //   [A D I C L; E B G M C; tJ tH K tG tI; F N H B D; O F J E A].
-  const T A = cpcq - T(2) * gmgm1 * a0pq - gmgmk * xz - wvno2 * gm1sq * wy;
+  const T correction = -T(2) * gmgm1 * a0pq - gmgmk * xz - wvno2 * gm1sq * wy;
+  const T A = stable_difference ? cpcq + correction
+                               : cpcq - T(2) * gmgm1 * a0pq - gmgmk * xz - wvno2 * gm1sq * wy;
   const T D = (wvno2 * cpy - cqx) * irho;
   const T I = -(twgm1 * a0pq + gammk * xz + wvno2 * gamm1 * wy) * irho;
   const T C = (cpz - wvno2 * cqw) * irho;
@@ -278,7 +282,7 @@ MD_HD void dunkin_apply_fast(T wvno2, T gam, T gammk, T rhol,
                 gm1sq * gm1sq * wy) * rho2;
   const T J = -(gammk * gamm1 * twgm1 * a0pq + gam * gammk * gammk * xz +
                 gamm1 * gm1sq * wy) * rhol;
-  const T K = a0 + T(2) * (cpcq - A);
+  const T K = stable_difference ? a0 - T(2) * correction : a0 + T(2) * (cpcq - A);
 
   dunkin_contract(wvno2,A,B,C,D,E,F,G,H,I,J,K,L,M,N,O,e,ee);
 }

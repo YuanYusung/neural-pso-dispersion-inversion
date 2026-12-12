@@ -20,9 +20,11 @@ DEFAULT_PRIOR = "continental"
 BOUNDS = {"continental": CONTINENTAL_BOUNDS, "dong": DONG_BOUNDS, shen.PRIOR: shen.BOUNDS}
 
 
-def physical_parameters(theta, prior=DEFAULT_PRIOR):
+def physical_parameters(theta, prior=DEFAULT_PRIOR, *, bounds=None):
     theta = np.atleast_2d(np.asarray(theta, dtype=np.float64))
-    box = BOUNDS[prior]
+    box = BOUNDS[prior] if bounds is None else np.asarray(bounds, dtype=np.float64)
+    if box.shape != BOUNDS[prior].shape:
+        raise ValueError("the bounds shape does not match the model prior")
     if theta.ndim != 2 or theta.shape[1] != len(box):
         raise ValueError(f"theta must have shape [batch,{len(box)}]")
     if not np.all(np.isfinite(theta) & (theta >= 0) & (theta <= 1)):
@@ -91,10 +93,10 @@ def _full_layers(p, spline_samples=60):
     return np.stack((h, vp, vs, rho), axis=2)
 
 
-def full_layers(theta, prior=DEFAULT_PRIOR, *, spline_samples=60):
+def full_layers(theta, prior=DEFAULT_PRIOR, *, spline_samples=60, bounds=None):
     """Layer thickness, Vp, Vs and density with a terminal elastic half-space."""
     if prior == shen.PRIOR:
-        return shen.layers(physical_parameters(theta, prior))
+        return shen.layers(physical_parameters(theta, prior, bounds=bounds))
     if spline_samples not in (30, 60):
         raise ValueError('Dong splines support 30 (published GRU demo) or 60 (common physical model) samples')
-    return _full_layers(physical_parameters(theta, prior), spline_samples)
+    return _full_layers(physical_parameters(theta, prior, bounds=bounds), spline_samples)

@@ -12,12 +12,17 @@ __host__ __device__ __forceinline__ double coordinate_floor(const PackedProfile 
 #ifdef __CUDACC__
 struct WindowProfile;
 struct OrderedProfile;
+struct CompensatedProfile;
 __host__ __device__ __forceinline__ double evaluate(const WindowProfile &, double, double);
 __host__ __device__ __forceinline__ double evaluate(const OrderedProfile &, double, double);
+__host__ __device__ __forceinline__ double evaluate(const CompensatedProfile &, double, double);
 __host__ __device__ __forceinline__ double coordinate_floor(const WindowProfile &) {
     return 16. * DBL_EPSILON;
 }
 __host__ __device__ __forceinline__ double coordinate_floor(const OrderedProfile &) {
+    return 16. * DBL_EPSILON;
+}
+__host__ __device__ __forceinline__ double coordinate_floor(const CompensatedProfile &) {
     return 16. * DBL_EPSILON;
 }
 #endif

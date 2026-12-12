@@ -8,31 +8,35 @@ from importlib.metadata import version
 import json
 from pathlib import Path
 
-from disba import PhaseDispersion
 import numpy as np
 
 from rayleigh_pso import shen
 from rayleigh_pso.forward import PackedGroupVelocity, PhysicalForward
 
 
-def stack_from_release(depth, vs):
+def stack_from_release(depth, vs, *, moho_search=(15., 70.)):
     """Keep each published sample constant over its nearest-depth cell."""
     mid = .5 * (depth[:-1] + depth[1:])
     gradient = np.diff(vs) / np.diff(depth)
     jumps = []
-    for lower, upper in ((0., 10.), (15., 70.)):
+    for lower, upper in ((0., 10.), moho_search):
         candidates = (mid >= lower) & (mid <= upper)
         jumps.append(float(mid[np.argmax(np.where(candidates, gradient, -np.inf))]))
     sediment_base, moho = jumps
-    boundaries = np.r_[depth[0], mid, depth[-1], shen.MAX_DEPTH]
+    boundaries = np.r_[depth[0], mid, shen.MAX_DEPTH]
+    v = np.r_[vs, vs[-1]]
+    if len(v) < shen.LAYER_COUNT:
+        boundaries = np.insert(boundaries, -1, depth[-1])
+        v = np.insert(v, -1, vs[-1])
     h = np.r_[np.diff(boundaries), 0.]
     z = np.r_[.5 * (boundaries[:-1] + boundaries[1:]), shen.MAX_DEPTH]
-    v = np.r_[vs, vs[-1], vs[-1]]
     vp, rho = shen.elastic_properties(v, z, z < sediment_base, z >= moho)
     return np.column_stack((h, vp, v, rho))[None, ...], sediment_base, moho
 
 
 def main(inputs, native_dir):
+    from disba import PhaseDispersion
+
     manifest = json.loads((inputs / "source.json").read_text())
     source = inputs / ("shen-" + Path(manifest["model_member"]).name)
     digest = sha256(source.read_bytes()).hexdigest()

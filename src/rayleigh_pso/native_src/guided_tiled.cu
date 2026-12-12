@@ -342,6 +342,9 @@ __global__ void guided_packed(const double *models, const double *periods,
     const md::PackedProfile model{
         {models+row, batch}, {models+row+field, batch}, {models+row+2*field, batch},
         nullptr, nullptr, nullptr, nullptr, nullptr,
+#ifdef RAYLEIGH_SHEN_2016
+        {models+row+3*field, batch},
+#endif
     };
     first[row] = no_window;
     for (int j=0; j<count; ++j) {
@@ -367,4 +370,7 @@ extern "C" int run_guided_packed(const double *models, const double *periods,
 }
 
 #include "guided_local.cuh"
+#include "guided_group.cuh"
+#ifndef RAYLEIGH_SHEN_2016
 #include "guided_resident.cuh"
+#endif

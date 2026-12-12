@@ -1,5 +1,5 @@
 #!/Users/yusong/miniforge3/bin/python
-"""Compare independent joint PSO restarts on a published Shen et al. grid node."""
+"""Compare NN and disba phase roots with packed group velocity on a Shen grid node."""
 
 import argparse
 import csv
@@ -36,10 +36,10 @@ def costs(result, obs):
 
 
 def validate_physics(obs, options, disba, theta):
-    """Check the variable-layer packed solve and fixed group path against stock phase roots."""
+    """Check the variable-layer packed solve and Richardson reference against stock phase roots."""
     models = full_layers(theta, shen.PRIOR)
     packed = PhysicalForward(obs.periods, **options).solve(models)
-    group = PackedGroupVelocity(obs.group_periods, polish=False, **options)
+    group = PackedGroupVelocity(obs.group_periods, polish=False, analytic=False, **options)
     columns = measurement_columns(obs.periods, obs.group)
     packed.update(group.solve(models, packed["c"][:, columns]))
     reference = disba.solve(theta)
@@ -68,9 +68,10 @@ def sweep(method, solver, obs, seeds, args, partial):
         rows.append(dict(method=method, restart=index, seed=seed, models=s["models"],
                          joint_wrms_pso=s["best_wrms"], phase_wrms_pso=s["best_phase_wrms"],
                          group_wrms_pso=s["best_group_wrms"], wall_s=s["wall_s"], layer_s=s["layer_s"],
-                         phase_s=s["kernel_s"] - s["group_s"], group_s=s["group_s"],
-                         guide_s=s["forward_s"] - s["kernel_s"], training_s=s["training_s"],
-                         other_s=s["wall_s"] - s["layer_s"] - s["forward_s"] - s["training_s"],
+                         phase_s=s["wall_breakdown_s"]["phase_wall_s"], group_s=s["wall_breakdown_s"]["group_wall_s"],
+                         guide_s=s["wall_breakdown_s"]["guide_s"] + s["wall_breakdown_s"]["feedback_s"],
+                         training_s=s["training_s"], other_s=sum(s["wall_breakdown_s"][k] for k in
+                                                               ("setup_s", "fitness_s", "move_s", "other_s")),
                          phase_equations=(s["equation_evaluations"] - s["group_evaluations"]
                                           if method == "nn" else None),
                          group_equations=s["group_evaluations"], group_failed_slots=s["group_failed_slots"],

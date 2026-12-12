@@ -146,7 +146,6 @@ def main():
     parser.add_argument("--route-limit", type=int)
     parser.add_argument("--particles", type=int, default=1024)
     parser.add_argument("--iterations", type=int, default=100)
-    parser.add_argument("--training-policy", choices=("adaptive", "fixed"), default="adaptive")
     parser.add_argument("--guide-seed", type=int, default=2025)
     parser.add_argument("--prior", choices=BOUNDS, default=DEFAULT_PRIOR)
     parser.add_argument("--workers", type=int, default=8)
@@ -175,7 +174,7 @@ def main():
     if any(not np.isin(record["obs"].periods, periods).all() for record in sites.values()):
         parser.error("the training sites must cover the configured period grid")
     options = dict(periods=periods, prior=args.prior, workers=args.workers, backend=args.backend,
-                   cuda_threads=args.cuda_threads, native_dir=args.native_dir, training_policy=args.training_policy)
+                   cuda_threads=args.cuda_threads, native_dir=args.native_dir)
     args.output.mkdir(parents=True, exist_ok=False)
     write_json(args.output / "config.json", dict(host=platform.node(), platform=platform.platform(),
                numpy=np.__version__, torch=torch.__version__, periods=periods.tolist(),

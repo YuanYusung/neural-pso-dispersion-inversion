@@ -40,11 +40,24 @@ def _spline(coef, t):
     return np.where(t <= .5, left, right)
 
 
-def admissible(theta):
+def regional_bounds(bounds):
+    """Copy and validate a site-specific Shen search box in parameter order."""
+    bounds = np.array(bounds, dtype=np.float64, copy=True, order="C")
+    if (bounds.shape != BOUNDS.shape or not np.isfinite(bounds).all()
+            or np.any(bounds[:, 0] >= bounds[:, 1])):
+        raise ValueError("Shen bounds must give finite, increasing limits for all 14 parameters")
+    if (bounds[1, 0] < 0. or bounds[3, 0] <= 0.
+            or bounds[[1, 3], 1].sum() > MAX_DEPTH - .5
+            or np.any(bounds[[0, 2, *range(4, len(PARAMETERS))], 0] <= 0.)):
+        raise ValueError("Shen bounds must permit positive elastic layers above the half-space")
+    return bounds
+
+
+def admissible(theta, bounds=BOUNDS):
     """Check the normalized box, both positive jumps and exact crust monotonicity."""
     theta = np.atleast_2d(theta)
     inside = np.all((theta >= 0.) & (theta <= 1.), axis=1)
-    p = BOUNDS[:, 0] + theta * np.diff(BOUNDS, axis=1).ravel()
+    p = bounds[:, 0] + theta * (bounds[:, 1] - bounds[:, 0])
     jumps = ((p[:, 4] > p[:, 2]) | (p[:, 1] == 0.)) & (p[:, 9] > p[:, 8])
     # A cubic's derivative is quadratic. Check both endpoints and the
     # interior minimum on each knot interval.
@@ -56,34 +69,34 @@ def admissible(theta):
     return inside & jumps & np.all(slopes >= -1e-12, axis=1)
 
 
-def initial_positions(rng, size):
+def initial_positions(rng, size, bounds=BOUNDS):
     """Draw a uniform swarm from the admissible part of the box."""
     result = np.empty((size, len(PARAMETERS)))
     filled = 0
     while filled < size:
         proposed = rng.random((max(128, 10 * (size - filled)), len(PARAMETERS)))
-        keep = proposed[admissible(proposed)][:size - filled]
+        keep = proposed[admissible(proposed, bounds)][:size - filled]
         result[filled:filled + len(keep)] = keep
         filled += len(keep)
     return result
 
 
-def feasible_step(position, proposed):
+def feasible_step(position, proposed, bounds=BOUNDS):
     """Shorten inadmissible PSO steps while retaining a physical solve per particle."""
     candidate = np.clip(proposed, 0., 1.)
-    rows = np.flatnonzero(~admissible(candidate))
+    rows = np.flatnonzero(~admissible(candidate, bounds))
     # Near a prior boundary a proposal can point outside at any step length.
     # Opposite trial directions give boundary particles room to keep moving.
     if len(rows):
         candidate[rows] = np.clip(2.*position[rows] - candidate[rows], 0., 1.)
-        rows = rows[~admissible(candidate[rows])]
+        rows = rows[~admissible(candidate[rows], bounds)]
     candidate[rows] = position[rows] + .5*(np.clip(proposed[rows], 0., 1.) - position[rows])
     for _ in range(5):
-        rows = rows[~admissible(candidate[rows])]
+        rows = rows[~admissible(candidate[rows], bounds)]
         if not len(rows):
             break
         candidate[rows] = .5*(candidate[rows] + position[rows])
-    rows = rows[~admissible(candidate[rows])]
+    rows = rows[~admissible(candidate[rows], bounds)]
     candidate[rows] = position[rows]
     return candidate
 

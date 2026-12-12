@@ -21,7 +21,8 @@ class DisbaGroupForward:
 
     backend = "disba-packed-group"
 
-    def __init__(self, periods, group_periods, *, workers=8, native_dir=DEFAULT_NATIVE_DIR, prior=DEFAULT_PRIOR):
+    def __init__(self, periods, group_periods, *, workers=8, native_dir=DEFAULT_NATIVE_DIR, prior=DEFAULT_PRIOR,
+                 analytic=True):
         from disba import DispersionError, PhaseDispersion
 
         if prior not in BOUNDS:
@@ -31,7 +32,9 @@ class DisbaGroupForward:
         if (np.any(self._columns == len(self.periods))
                 or not np.array_equal(self.periods[self._columns], self.group_periods)):
             raise ValueError("group periods must be included in the phase solve grid")
-        self._group = PackedGroupVelocity(self.group_periods, workers=1, native_dir=native_dir, prior=prior)
+        self._group = PackedGroupVelocity(self.group_periods, workers=1, native_dir=native_dir, prior=prior,
+                                          analytic=analytic)
+        self.group_method = "analytic_fp64" if analytic else "stencil"
         self.threads, self.prior = workers, prior
         self._group_solve = partial(self._group.solve, validate=False)
         self._phase_solver, self._dispersion_error = PhaseDispersion, DispersionError
@@ -59,7 +62,7 @@ class DisbaGroupForward:
     def transfer_status(self):
         return dict(disba_version=self.disba_version, disba_phase_sha256=self.disba_sha256,
                     models_evaluated=self.models, phase_retries=self.phase_retries, phase_s=self.phase_s,
-                    phase_evaluations_counted=False)
+                    phase_evaluations_counted=False, cpu_group_method=self.group_method)
 
     def _phase(self, model):
         solver = self._phase_solver(*np.ascontiguousarray(model.T), algorithm="dunkin", dc=.005)
@@ -107,4 +110,5 @@ class DisbaGroupForward:
         self.models += len(models)
         return dict(c=c, valid=valid, **group, n_eval=group["group_evaluations"], layer_s=layer_s,
                     forward_s=forward_s, kernel_s=phase_s+group["group_s"], training_s=0.,
+                    phase_wall_s=phase_s, group_wall_s=group["group_s"],
                     fallback_slots=0, window_slots=0, global_window_slots=0)

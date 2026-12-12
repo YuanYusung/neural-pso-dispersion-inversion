@@ -8,6 +8,9 @@ struct WindowProfile {
     static constexpr int L = PackedProfile::L;
     static constexpr int refinement = 1;
     ProfileColumn rho, ivp, ivs, twice_vs2, irho;
+#ifdef RAYLEIGH_SHEN_2016
+    ProfileColumn thickness;
+#endif
 };
 
 struct OrderedProfile {
@@ -17,7 +20,7 @@ struct OrderedProfile {
     WindowProfile window;
 };
 
-template<class T, bool extended = false, bool wide_args = extended>
+template<class T, bool extended = false, bool wide_args = extended, bool shape = false>
 MD_HD double evaluate_window(const WindowProfile &m, T omega, T speed) {
     // Scale the compound vector by powers of horizontal wavenumber. Setting
     // k = 1 in the contraction preserves the dimensional secular zero.
@@ -25,7 +28,10 @@ MD_HD double evaluate_window(const WindowProfile &m, T omega, T speed) {
     const T scaled = extended && omega < T(1e-4) ? speed * T(1e-4) / omega : speed;
     const T inverse_scaled = extended ? T(1) / scaled : inverse_speed;
     const T inverse_speed2 = inverse_scaled * inverse_scaled;
+    const T k = omega * inverse_speed;
+#ifndef RAYLEIGH_SHEN_2016
     const T kh = T(.5) * omega * inverse_speed, kh2 = kh * kh;
+#endif
     constexpr int last = WindowProfile::L - 1;
     const T cp = scaled * T(m.ivp[last]), cs = scaled * T(m.ivs[last]);
     const T pp0 = fma(-cp, cp, T(1)), qq0 = fma(-cs, cs, T(1));
@@ -39,6 +45,9 @@ MD_HD double evaluate_window(const WindowProfile &m, T omega, T speed) {
     };
     int exponent = 0;
     for (int layer = last - 1; layer >= 0; --layer) {
+#ifdef RAYLEIGH_SHEN_2016
+        const T kh = T(m.thickness[layer]) * k, kh2 = kh * kh;
+#endif
         const T up = scaled * T(m.ivp[layer]), us = scaled * T(m.ivs[layer]);
         const T pp = fma(-up, up, T(1)), qq = fma(-us, us, T(1));
         const T a = kh2 * pp, b = kh2 * qq;
@@ -70,18 +79,27 @@ MD_HD double evaluate_window(const WindowProfile &m, T omega, T speed) {
             const T amplitude = dunkin_max_amplitude(next);
             const int shift = amplitude > T(0x1p32) ? 32 : amplitude < T(0x1p-32) ? -32 : 0;
             const T scale = shift > 0 ? T(0x1p-32) : shift < 0 ? T(0x1p32) : T(1);
-            exponent += shift;
+            if constexpr (!shape) exponent += shift;
             #pragma unroll
             for (int i = 0; i < 5; ++i) next[i] *= scale;
         }
         #pragma unroll
         for (int i = 0; i < 5; ++i) e[i] = next[i];
     }
+    if constexpr (shape) {
+        // Undo the component scaling before normalizing the signed equation.
+        const T e1 = e[1] * k, e3 = e[3] * k, e4 = e[4] * (k*k);
+        return e[0] / sqrt(e[0]*e[0] + e1*e1 + e[2]*e[2] + e3*e3 + e4*e4 + shape_small<T>());
+    }
     return ldexp(static_cast<double>(e[0]), exponent);
 }
 
 MD_HD double evaluate(const WindowProfile &m, double omega, double speed) {
+#ifdef RAYLEIGH_SHEN_2016
+    return evaluate_window<double, false, true>(m, omega, speed);
+#else
     return evaluate_window(m, omega, speed);
+#endif
 }
 
 __device__ __noinline__ double ordered_small_layers(const WindowProfile &m, double omega, double speed) {
@@ -107,7 +125,19 @@ MD_HD double evaluate(const OrderedProfile &m, double omega, double speed) {
 
 }  // namespace md
 
+#include "compensated_eval.cuh"
+
 namespace {
+
+__device__ md::WindowProfile local_profile(const double *models, const double *aux, int batch, int row) {
+    const int field = batch * md::WindowProfile::L;
+    return {{models + 2 * field + row, batch}, {aux + row, batch}, {aux + field + row, batch},
+            {aux + 2 * field + row, batch}, {aux + 3 * field + row, batch},
+#ifdef RAYLEIGH_SHEN_2016
+            {models + 3 * field + row, batch},
+#endif
+    };
+}
 
 __global__ void prepare_local_layers(const double *models, double *aux, int cells) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < cells; i += blockDim.x * gridDim.x) {
@@ -119,7 +149,8 @@ __global__ void prepare_local_layers(const double *models, double *aux, int cell
     }
 }
 
-__device__ void solve_neural_window(const md::WindowProfile &profile, double omega, double center,
+template<class Profile>
+__device__ void solve_neural_window(const Profile &profile, double omega, double center,
                                     double limit, double spacing, double prior_slope, double cutoff,
                                     double &slope_out, DisbaCell &cell) {
     const double target = .125 * full_tolerance * center;
@@ -149,7 +180,7 @@ __device__ void solve_neural_window(const md::WindowProfile &profile, double ome
     if (std::abs(delta) < target) delta = copysign(target, delta);
     double b = a + delta;
     double lo = NAN, hi = NAN, flo = NAN, fhi = NAN;
-    for (int i = 0; i < 4 && b > left && b < right && b != a; ++i) {
+    for (int i = 0; i < 6 && b > left && b < right && b != a; ++i) {
         const double fb = probe(b);
         if (!std::isfinite(fb)) break;
         const double slope = (fb - fa) / (b - a);
@@ -158,16 +189,26 @@ __device__ void solve_neural_window(const md::WindowProfile &profile, double ome
             slope_out = slope;
             return;
         }
-        if ((fa < 0.) != (fb < 0.) && (!std::isfinite(lo) || std::abs(b - a) < hi - lo)) {
+        if (b > lo && b < hi) {
+            // Keep tightening the existing bracket even when the last two
+            // secant iterates approach the zero from the same side.
+            if ((fb < 0.) == (flo < 0.)) {
+                lo = b;
+                flo = fb;
+            } else {
+                hi = b;
+                fhi = fb;
+            }
+        } else if ((fa < 0.) != (fb < 0.) && (!std::isfinite(lo) || std::abs(b - a) < hi - lo)) {
             lo = fmin(a, b);
             hi = fmax(a, b);
             flo = a < b ? fa : fb;
             fhi = a < b ? fb : fa;
-            if (hi - lo <= target + 4. * DBL_EPSILON * center) {
-                cell.root = .5 * (lo + hi);
-                slope_out = slope;
-                return;
-            }
+        }
+        if (hi - lo <= target + 4. * DBL_EPSILON * center) {
+            cell.root = .5 * (lo + hi);
+            slope_out = (fhi - flo) / (hi - lo);
+            return;
         }
         const double correction = -fb / slope;
         if (!std::isfinite(correction)) break;
@@ -189,10 +230,11 @@ __device__ void solve_neural_window(const md::WindowProfile &profile, double ome
     }
 }
 
-template<bool neural>
+template<bool neural, bool compensated = false>
 __global__ void solve_local_periods(const double *models, const double *aux, const double *periods,
                                     const double *guess, const double *radius, DisbaCell *out, int batch, int count,
-                                    const double *spacing, const double *tangent, double *next_tangent) {
+                                    const double *spacing, const double *tangent, double *next_tangent,
+                                    const md::DoubleSingle *prepared = nullptr) {
     const int thread = blockIdx.x * blockDim.x + threadIdx.x;
     if (thread >= batch * count) return;
     const int j = thread / batch, row = thread % batch, slot = row * count + j;
@@ -205,14 +247,17 @@ __global__ void solve_local_periods(const double *models, const double *aux, con
     const double cutoff = models[field + (layers - 1) * batch + row];
     if (!(center > 1. && center < .99 * cutoff && width > 0. && periods[j] >= 6. && periods[j] <= 1000.)) return;
     const double omega = md::two_pi<double>() / periods[j];
-    const md::WindowProfile profile = {
-        {models + 2 * field + row, batch}, {aux + row, batch}, {aux + field + row, batch},
-        {aux + 2 * field + row, batch}, {aux + 3 * field + row, batch},
-    };
+    const auto profile = local_profile(models, aux, batch, row);
     const double bound = fmin(.012, width);
     if constexpr (neural) {
-        solve_neural_window(profile, omega, center, bound, spacing[slot], tangent[slot], cutoff,
-                            next_tangent[slot], cell);
+        if constexpr (compensated) {
+            const md::CompensatedProfile fast{profile, prepared, row, batch};
+            solve_neural_window(fast, omega, center, bound, spacing[slot], tangent[slot], cutoff,
+                                next_tangent[slot], cell);
+        } else {
+            solve_neural_window(profile, omega, center, bound, spacing[slot], tangent[slot], cutoff,
+                                next_tangent[slot], cell);
+        }
         return;
     }
     const double target = .125 * full_tolerance * center;

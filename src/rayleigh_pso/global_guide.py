@@ -62,7 +62,9 @@ class GlobalBracketGuide(nn.Module):
         center, width = self(theta)
         width = (width * self.window_scale).clamp(.0025, .25)
         valid = center.isfinite() & (center > 0.) & width.isfinite()
-        radii = self.radius.expand_as(center).contiguous()
+        # The solver can tighten a first-period hint in place. A one-model
+        # expansion is already contiguous and would alias the calibration.
+        radii = self.radius.expand_as(center).clone(memory_format=torch.contiguous_format)
         return (torch.where(valid, center, torch.nan).to(torch.float64).contiguous(),
                 torch.where(valid, width, torch.nan).to(torch.float64).contiguous(), radii)
 
@@ -77,11 +79,9 @@ class GlobalBracketGuide(nn.Module):
         self.calibration.append(tuple(value[held] for value in data))
         self.replay.append(tuple(value[~held] for value in data))
 
-    def fit(self, *, steps=None, batch_size=256):
+    def fit(self, *, steps, batch_size=128):
         if not len(self.replay):
             return
-        if steps is None:
-            steps = 96 if self.steps == 0 else 12
         for _ in range(steps):
             theta, roots, valid = self.replay.sample(batch_size, self.device)
             center, width = self._base_prediction(theta)

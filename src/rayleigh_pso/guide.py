@@ -13,13 +13,13 @@ from .models import N_PARAMETERS
 
 
 GUIDE_INPUT_SIZE = 2 * N_PARAMETERS + 10
-GUIDE_ARCHITECTURES = {"64x2": (64, False), "96x2": (96, False), "64x3": (64, True), "96x3": (96, True)}
-LEGACY_GUIDE_ARCHITECTURE = "64x2"
-DEFAULT_GUIDE_ARCHITECTURE = "96x3"
+# Retain tensor layouts for loading historical checkpoints only.
+_CHECKPOINT_LAYOUTS = {"64x2": (64, False), "96x2": (96, False), "64x3": (64, True), "96x3": (96, True)}
+DEFAULT_GUIDE_ARCHITECTURE = "64x2"
 
 
 def _weight_shapes(architecture, input_size=GUIDE_INPUT_SIZE):
-    width, residual = GUIDE_ARCHITECTURES[architecture]
+    width, residual = _CHECKPOINT_LAYOUTS[architecture]
     # Keep the original output head at indices 4 and 5 in all checkpoints.
     shapes = ((input_size, width), (width,), (width, width), (width,), (width, 2), (2,))
     return shapes + ((width, width), (width,)) if residual else shapes
@@ -28,7 +28,7 @@ def _weight_shapes(architecture, input_size=GUIDE_INPUT_SIZE):
 class LiveBracketGuide(torch.nn.Module):
     """Predict a residual center and positive half-width with an FP32 MLP."""
 
-    def __init__(self, weights, calibration, device, *, architecture=LEGACY_GUIDE_ARCHITECTURE, motion_scaled=False):
+    def __init__(self, weights, calibration, device, *, architecture=DEFAULT_GUIDE_ARCHITECTURE, motion_scaled=False):
         super().__init__()
         self.architecture = architecture
         self.input_size = weights[0].shape[0]
@@ -40,11 +40,13 @@ class LiveBracketGuide(torch.nn.Module):
         self.calibration = calibration
         self.motion_scaled = motion_scaled
         self.radius = self.first_width = self.absolute_radius = None
+        self.motion_head = None
         self.steps = 0
 
     @classmethod
-    def cold(cls, seed, device, *, architecture=LEGACY_GUIDE_ARCHITECTURE, motion_scaled=False,
+    def cold(cls, seed, device, *, motion_scaled=False,
              input_size=GUIDE_INPUT_SIZE):
+        architecture = DEFAULT_GUIDE_ARCHITECTURE
         rng = np.random.default_rng(seed)
         weights = [np.zeros(shape, dtype=np.float32) for shape in _weight_shapes(architecture, input_size)]
         for i in (0, 2):
@@ -52,46 +54,16 @@ class LiveBracketGuide(torch.nn.Module):
             weight[:] = rng.normal(0., np.sqrt(2 / len(weight)), weight.shape)
         return cls(weights, 1., device, architecture=architecture, motion_scaled=motion_scaled)
 
-    def expanded(self, architecture, seed):
-        """Widen a trained guide and/or append an initially zero residual block."""
-        if architecture == self.architecture:
-            return self
-        old_width, old_residual = GUIDE_ARCHITECTURES[self.architecture]
-        width, residual = GUIDE_ARCHITECTURES[architecture]
-        if width < old_width or (old_residual and not residual):
-            raise ValueError(f"cannot shrink guide checkpoint from {self.architecture} to {architecture}")
-        weights = [np.zeros(shape, dtype=np.float32) for shape in _weight_shapes(architecture, self.input_size)]
-        rng = np.random.default_rng(seed)
-        # New channels see the inputs but start with zero contribution to the old heads.
-        if width > old_width:
-            for i in (0, 2):
-                extra = weights[i][:, old_width:]
-                extra[:] = rng.normal(0., np.sqrt(2 / len(extra)), extra.shape)
-        inherited = [tuple(slice(n) for n in weight.shape) for weight in self.weights]
-        for dest, source, region in zip(weights, self.weights, inherited):
-            dest[region] = source.detach().cpu().numpy()
-        guide = type(self)(weights, self.calibration, self.weights[0].device,
-                           architecture=architecture, motion_scaled=self.motion_scaled)
-        guide.steps = self.steps
-        guide.radius, guide.first_width, guide.absolute_radius = self.radius, self.first_width, self.absolute_radius
-        settings = {name: value for name, value in self.optimizer.param_groups[0].items() if name != "params"}
-        guide.optimizer.param_groups[0].update(settings)
-        for source, dest, region in zip(self.weights, guide.weights, inherited):
-            for name, value in self.optimizer.state.get(source, {}).items():
-                if torch.is_tensor(value) and value.shape == source.shape:
-                    padded = value.new_zeros(dest.shape)
-                    padded[region] = value
-                    guide.optimizer.state[dest][name] = padded
-                else:
-                    guide.optimizer.state[dest][name] = value.clone() if torch.is_tensor(value) else value
-        return guide
-
     @property
     def ready(self):
         return self.steps > 0 or self.radius is not None
 
     def forward(self, x):
-        w0, b0, w1, b1, out, output_bias, *residual = self.weights
+        return self.project(x, self.weights)
+
+    @staticmethod
+    def project(x, weights):
+        w0, b0, w1, b1, out, output_bias, *residual = weights
         if residual:
             inference = not torch.is_grad_enabled()
             for weight, shift in ((w0, b0), (w1, b1)):
@@ -135,7 +107,7 @@ class LiveBracketGuide(torch.nn.Module):
         inputs, motion = self.condition_on_motion(x)
         prediction = self(inputs) if project is None else project(inputs)
         residual_scale = scale if motion is None else scale * motion
-        center = base + residual_scale * prediction[..., 0]
+        center = base + residual_scale * self.corrected(inputs, prediction)
         # The previous-root guard checks the absolute curve. The trial step is
         # calibrated for the error in its period-to-period increment.
         width = self.calibration * scale * (F.softplus(prediction[..., 1]) + .01)
@@ -154,7 +126,47 @@ class LiveBracketGuide(torch.nn.Module):
         digest = sha256()
         for weight in self.weights:
             digest.update(weight.detach().cpu().numpy().tobytes())
+        if self.motion_head is not None:
+            digest.update(self.motion_head.cpu().numpy().tobytes())
         return digest.hexdigest()
+
+    def corrected(self, inputs, prediction):
+        center = prediction[..., 0]
+        if self.motion_head is not None:
+            center = center + inputs[:, 0, :self.parameter_count] @ self.motion_head
+        return center
+
+    @torch.no_grad()
+    def fit_motion_head(self, inputs, label, valid, split):
+        """Fit a period-specific linear skip from the shared particle displacement."""
+        self.motion_head = None
+        if split < self.parameter_count or len(inputs) - split < 4:
+            return
+        # These columns repeat across periods. One small ridge solve per period
+        # fits the MLP's remaining error without backpropagating through the head.
+        step = inputs[:, 0, :self.parameter_count]
+        residual = label - self(inputs)[..., 0]
+        train = step[:split]
+        mask = valid[:split].T
+        design = train[None] * mask[..., None]
+        penalty = .02 * mask.sum(1).clamp_min(1)
+        eye = torch.eye(self.parameter_count, dtype=step.dtype, device=step.device)
+        gram = design.mT @ design + penalty[:, None, None] * eye
+        target = torch.where(mask, residual[:split].T.clamp(-6., 6.), 0.)
+        weights = torch.linalg.solve(gram, design.mT @ target[..., None]).squeeze(-1).T.contiguous()
+        # Accept the whole curve together. Independently switching adjacent
+        # periods on and off can introduce steps into a smooth prediction.
+        known = valid[split:]
+        before = torch.where(known, residual[split:], 0.)
+        after = torch.where(known, before - step[split:] @ weights, 0.)
+        pairs = known[:, 1:] & known[:, :-1]
+
+        def score(error):
+            return (error.abs().sum() + 2. * (torch.diff(error, dim=1).abs() * pairs).sum()
+                    + error.shape[1] * error[:, 0].abs().sum())
+
+        if score(after) < .98 * score(before):
+            self.motion_head = weights
 
     @torch.no_grad()
     def temporal_step(self, width, motion, limit):
@@ -201,6 +213,7 @@ class LiveBracketGuide(torch.nn.Module):
             total.backward()
             self.optimizer.step()
             self.steps += 1
+        self.fit_motion_head(inputs, label, valid, split)
         self.calibrate(x[split:], base[split:], scale[split:], roots[split:], valid[split:])
 
     @torch.no_grad()
@@ -208,12 +221,12 @@ class LiveBracketGuide(torch.nn.Module):
         if len(x) < 2:
             return
         inputs, motion = self.condition_on_motion(x)
-        prediction = self(inputs)
+        prediction = self.corrected(inputs, self(inputs))
         if motion is None:
-            residual = roots - (base + scale * prediction[..., 0])
+            residual = roots - (base + scale * prediction)
         else:
             valid = valid & (motion >= 1e-5)
-            residual = (roots - base) / motion.clamp_min(1e-5) - scale * prediction[..., 0]
+            residual = (roots - base) / motion.clamp_min(1e-5) - scale * prediction
         absolute = torch.nanquantile(torch.where(valid, residual.abs(), torch.nan), .9, dim=0)
         initial = torch.full_like(absolute, .006) if self.absolute_radius is None else self.absolute_radius
         absolute = torch.where(absolute.isfinite(), absolute.clamp(1e-6, .25), initial)
@@ -254,6 +267,8 @@ class LiveBracketGuide(torch.nn.Module):
                 state["model_budget"] = model_budget
             if self.input_size != GUIDE_INPUT_SIZE:
                 state["input_size"] = self.input_size
+            if self.motion_head is not None:
+                state["motion_head"] = self.motion_head
             torch.save(state, temporary)
             temporary.replace(path)
 
@@ -272,7 +287,7 @@ class LiveBracketGuide(torch.nn.Module):
     def from_checkpoint(cls, state, periods, device):
         try:
             archived_periods = state["periods"].numpy()
-            architecture = state.get("architecture", LEGACY_GUIDE_ARCHITECTURE)
+            architecture = state.get("architecture", DEFAULT_GUIDE_ARCHITECTURE)
             input_size = state.get("input_size", GUIDE_INPUT_SIZE)
             if not isinstance(input_size, int) or input_size < 12 or input_size % 2:
                 raise ValueError("invalid number of local guide inputs")
@@ -316,4 +331,10 @@ class LiveBracketGuide(torch.nn.Module):
             guide.radius, guide.first_width = radius.to(device), first.to(device)
         if absolute is not None:
             guide.absolute_radius = absolute.to(device)
+        head = state.get("motion_head")
+        if head is not None:
+            if (not torch.is_tensor(head) or head.shape != (guide.parameter_count, len(periods))
+                    or head.dtype != torch.float32 or not head.isfinite().all()):
+                raise ValueError("checkpoint contains an invalid motion head")
+            guide.motion_head = head.to(device)
         return guide

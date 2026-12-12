@@ -1,6 +1,9 @@
 // Implicit differentiation of the signed Dunkin equation, following modisp.
 #pragma once
 
+#include "group_stencil.hpp"
+#include "group_derivatives.cuh"
+
 namespace packed_group {
 
 constexpr int layers = md::PackedProfile::L;
@@ -41,10 +44,6 @@ struct Trace {
     double evaluate(double omega, double c) const {
         return md::evaluate_packed<true>(medium, omega, c);
     }
-};
-
-struct Stencil {
-    double cp, cm, wp, wm;
 };
 
 inline double polish(Trace &trace, double omega, double c, int &evaluations) {
@@ -92,17 +91,8 @@ inline double velocity(Trace &trace, double omega, double c, int &evaluations) {
     for (int i=0; i<5; ++i) {
         const auto fine = sample(trace, omega, c, .5*hc, .5*hw);
         evaluations += 4;
-        const double ah = (fine.cp-fine.cm)/hc, bh = (fine.wp-fine.wm)/hw;
-        const double a = (4.*ah-(coarse.cp-coarse.cm)/(2.*hc))/3.;
-        const double b = (4.*bh-(coarse.wp-coarse.wm)/(2.*hw))/3.;
-        const double den = a+b;
-        if (std::abs(den) > 64.*DBL_EPSILON*(std::abs(a)+std::abs(b))) {
-            const double u = c*(a/den);
-            const double ea = std::abs(a-ah)+16.*DBL_EPSILON*(std::abs(fine.cp)+std::abs(fine.cm))/hc;
-            const double eb = std::abs(b-bh)+16.*DBL_EPSILON*(std::abs(fine.wp)+std::abs(fine.wm))/hw;
-            const double error = c*(std::abs(b/den)*ea+std::abs(a/den)*eb)/std::abs(den);
-            if (std::isfinite(u) && u > 0. && error <= 2.5e-5*std::max(c, u)) return u;
-        }
+        const double u = velocity_from_stencils(coarse, fine, c, hc, hw);
+        if (std::isfinite(u)) return u;
         hc *= .5;
         hw *= .5;
         coarse = fine;
@@ -110,7 +100,19 @@ inline double velocity(Trace &trace, double omega, double c, int &evaluations) {
     }
     return NAN;
 }
-template<bool refine_phase>
+inline double analytic_velocity(const Trace &trace, double omega, double c, int &evaluations) {
+    if (!(c > 0. && c < .98*trace.medium.vs[layers-1] && omega >= 1e-4)) return NAN;
+    const md::WindowProfile profile{
+        trace.medium.rho, {trace.ivp, 1}, {trace.ivs, 1}, {trace.vs2, 1}, {trace.irho, 1},
+#ifdef RAYLEIGH_SHEN_2016
+        trace.medium.h,
+#endif
+    };
+    ++evaluations;
+    return md::analytic_group(profile, omega, c);
+}
+
+template<bool refine_phase, bool analytic = false>
 int run(const double *models, const double *periods, const double *phase,
         double *group, int *evaluations, int batch, int count, int workers) {
     if (batch < 1 || count < 1 || workers < 1) return 1;
@@ -123,6 +125,10 @@ int run(const double *models, const double *periods, const double *phase,
             const double omega = md::two_pi<double>()/periods[j];
             double c = phase[slot];
             if constexpr (refine_phase) c = polish(trace, omega, c, evaluations[slot]);
+            if constexpr (analytic) {
+                group[slot] = analytic_velocity(trace, omega, c, evaluations[slot]);
+                if (std::isfinite(group[slot])) continue;
+            }
             group[slot] = velocity(trace, omega, c, evaluations[slot]);
         }
     }
@@ -138,4 +144,15 @@ extern "C" int run_packed_group(const double *models, const double *periods, con
 extern "C" int run_packed_group_polished(const double *models, const double *periods, const double *phase,
                                           double *group, int *evaluations, int batch, int count, int workers) {
     return packed_group::run<true>(models, periods, phase, group, evaluations, batch, count, workers);
+}
+
+
+extern "C" int run_packed_group_analytic(const double *models, const double *periods, const double *phase,
+                                          double *group, int *evaluations, int batch, int count, int workers) {
+    return packed_group::run<false, true>(models, periods, phase, group, evaluations, batch, count, workers);
+}
+
+extern "C" int run_packed_group_polished_analytic(const double *models, const double *periods, const double *phase,
+                                                  double *group, int *evaluations, int batch, int count, int workers) {
+    return packed_group::run<true, true>(models, periods, phase, group, evaluations, batch, count, workers);
 }

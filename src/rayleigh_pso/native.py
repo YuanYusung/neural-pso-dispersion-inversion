@@ -124,14 +124,11 @@ extern "C" void pack_elastic_profiles(const double *parameters, const double *cr
 def library_name(backend, arch=None, *, prior=DEFAULT_PRIOR):
     if prior not in BOUNDS:
         raise ValueError(f"unknown model prior {prior!r}")
-    if prior == shen.PRIOR:
-        if backend == "cpu" and arch is None:
-            return "guided_cpu_shen2016.so"
-        raise ValueError("the Shen land model requires the CPU backend")
+    suffix = "_shen2016" if prior == shen.PRIOR else ""
     if backend == "cpu" and arch is None:
-        return "guided_cpu.so"
+        return f"guided_cpu{suffix}.so"
     if backend == "cuda" and arch in CUDA_ARCHS:
-        return f"guided_sm{arch}.so"
+        return f"guided_sm{arch}{suffix}.so"
     architectures = ", ".join(map(str, CUDA_ARCHS))
     raise ValueError(f"use backend cpu without an architecture, or cuda with one of {architectures}")
 
@@ -161,7 +158,8 @@ def cpu_translation_unit(work):
         (work / filename).write_text(header.replace("__forceinline__ ", "inline "))
     unit = work / "guided_cpu.cpp"
     unit.write_text("#include <cstddef>\n" + rows.replace("__device__ ", "") + CPU_BATCH
-                    + '\n#include "packed_group.hpp"\n')
+                    + '\n#include "packed_group.hpp"\n#ifdef RAYLEIGH_SHEN_2016\n'
+                    + '#include "shen_profiles.hpp"\n#endif\n')
     return unit
 
 
@@ -175,14 +173,16 @@ def build_native(backend="cpu", *, native_dir=DEFAULT_NATIVE_DIR, arch=None, cxx
         if backend == "cpu":
             compiler = cxx or os.environ.get("CXX") or "g++"
             flags = ["-march=native", "-ffp-contract=off", "-fno-math-errno", "-fopenmp", "-fPIC"]
-            if prior == shen.PRIOR:
-                flags.append("-DRAYLEIGH_SHEN_2016")
             unit = cpu_translation_unit(work)
         else:
             compiler = nvcc or os.environ.get("NVCC") or "nvcc"
             flags = [f"-arch=sm_{arch}", "-Xcompiler=-fPIC", "--expt-relaxed-constexpr", "--fmad=false",
                      "--cudart=static"]
+            if arch == 80 and prior == shen.PRIOR:
+                flags.append("-DRAYLEIGH_JOINT_FP64")
             unit = SOURCE / "guided_tiled.cu"
+        if prior == shen.PRIOR:
+            flags.append("-DRAYLEIGH_SHEN_2016")
         binary = work / destination.name
         subprocess.run([compiler, "-std=c++17", "-O3", "-shared", *flags, *PACKED_FLAGS,
                         "-I", str(SOURCE), str(unit), "-o", str(binary)],
